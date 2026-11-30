@@ -96,8 +96,6 @@ A differential harness backs this up. It runs the original Python against the co
 
 No binding may shadow another. A comprehension variable, quantified variable or ghost may not reuse a name visible where it is bound (`[x for x in x]` is rejected). Python also keeps a comprehension variable apart from a module function of the same name, and from a local bound elsewhere in the function. In those cases the model renames the variable (`[f + 1 for f in f(xs)]` binds `f2`), so the generated Dafny shows the new name.
 
-**Calls inside `and` / `or` / conditional expressions.** The engine may evaluate a call to a loop-bearing function before the short-circuit test, even though Python would skip it. This never makes a proof wrong, but it can make one fail spuriously, with a precondition or termination error for a call Python never makes. Bind the call to a variable inside an `if` instead.
-
 **Must return.** A function with a non-`None` return type must return or raise on every path. Python would silently return `None`, which the model could not represent.
 
 **Aliasing.** Python lists, dicts and sets are shared references, while the model treats them as values. The following keep any sharing invisible:
