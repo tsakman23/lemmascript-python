@@ -31,7 +31,7 @@ import {
   type ErasedTypeParam,
   type ExtractTypeCtx,
 } from "./extract-types.js";
-import type { RawExpr, RawStmt, RawFunction, RawModule, RawClass, RawConst, RawGhostLet, RawGhostAssign } from "./rawir.js";
+import type { RawExpr, RawStmt, RawFunction, RawModule, RawClass, RawConst, RawGhostLet, RawGhostAssign, RawSpec } from "./rawir.js";
 import { normalizeBigIntLiteral } from "./rawir.js";
 import { setUserNames, freshName } from "./names.js";
 import { LexicalNames, rejectForwardLocalCaptures } from "./lexical-names.js";
@@ -3070,8 +3070,9 @@ function extractModuleImpl(sourceFile: SourceFile, options: LscOptions,
   // In brownfield mode, keep dependencies of selected functions and methods.
   if (hasVerifyDirective) {
     const referencedNames = new Set<string>();
-    function collectSpecNames(spec: string | null) {
-      if (!spec) return;
+    // HOOK(external-frontend): specs are `RawSpec`; this extractor only makes text.
+    function collectSpecNames(spec: RawSpec | null) {
+      if (typeof spec !== "string" || !spec) return;
       for (const m of spec.matchAll(/\b([a-zA-Z_]\w*)\b/g)) referencedNames.add(m[1]);
     }
     function collectNames(stmts: RawStmt[]) {

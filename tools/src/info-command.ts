@@ -11,7 +11,7 @@
  */
 
 import { writeFileSync } from "fs";
-import type { RawFunction, RawModule } from "./rawir.js";
+import type { RawFunction, RawModule, RawSpec } from "./rawir.js";
 import type { TFunction, TModule } from "./typedir.js";
 import { tyToCanonical } from "./types.js";
 import { parseSpecType } from "./spec-type.js";
@@ -19,9 +19,9 @@ import type { LscOptions } from "./config.js";
 
 interface FnInfo {
   sig: string;
-  requires: string[];
-  ensures: string[];
-  decreases: string | null;
+  requires: RawSpec[];   // HOOK(external-frontend): text, or a frontend's pre-parsed RawExpr
+  ensures: RawSpec[];
+  decreases: RawSpec | null;
 }
 
 function renderSig(fn: RawFunction): string {

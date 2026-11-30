@@ -5,13 +5,13 @@
  * No mutation — each let extends the chain, lookup walks it.
  */
 
-import type { RawExpr, RawStmt, RawFunction, RawModule } from "./rawir.js";
+import type { RawExpr, RawStmt, RawFunction, RawModule, RawSpec } from "./rawir.js";
 import type { Ty, TExpr, TStmt, TFunction, TModule, TParam, CallKind } from "./typedir.js";
 import { isBigInt, optAbsent, tyEqual, isTerminatorKind } from "./typedir.js";
 import { tyToCanonical } from "./types.js";
 import { parseSpecType } from "./spec-type.js";
 import type { TypeDeclInfo } from "./types.js";
-import { parseExpr } from "./specparser.js";
+import { parseSpec } from "./specparser.js";
 import { freshName } from "./names.js";
 import { recognizeBuiltin, builtinSpec, callbackArgumentTypes, callbackBaseArity } from "./builtins.js";
 import { declOf, declOfKind, declOfDotted, declOfTy, tyBaseName, remainingVariant } from "./typedecls.js";
@@ -724,7 +724,12 @@ function refEqHazard(ty: Ty, typeDecls: TypeDeclInfo[]): boolean {
 }
 
 const _warnedRefEq = new Set<string>();
+// HOOK(external-frontend): a source language whose `==` is structural (declared in
+// the Raw IR envelope) has no reference-equality hazard to warn about.
+let _structuralEquality = false;
+export function setStructuralEquality(on: boolean): void { _structuralEquality = on; }
 function warnRefEq(op: string, l: Ty, r: Ty): void {
+  if (_structuralEquality) return;
   const label = (t: Ty) => t.kind === "user" ? t.name : t.kind;
   const msg = `'${op}' compares non-primitive operands (${label(l)} ${op} ${label(r)}): structural equality in the proof, but reference equality when this TypeScript runs. Sound only if operands are primitives or a canonical (string/number) encoding; otherwise compare via an explicit structural equals.`;
   if (_warnedRefEq.has(msg)) return;
@@ -2025,16 +2030,16 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
 
 // ── Resolve specs ────────────────────────────────────────────
 
-function resolveSpec(spec: string, ctx: Ctx): TExpr {
-  return resolveExpr(parseExpr(spec), ctx);
+function resolveSpec(spec: RawSpec, ctx: Ctx): TExpr {
+  return resolveExpr(parseSpec(spec), ctx);
 }
 
-function resolveSpecs(specs: string[], ctx: Ctx, threadAcrossSpecs = false): TExpr[] {
+function resolveSpecs(specs: RawSpec[], ctx: Ctx, threadAcrossSpecs = false): TExpr[] {
   const result: TExpr[] = [];
   let specCtx = ctx;
   for (const spec of specs) {
     let clauseCtx = specCtx;
-    for (const clause of splitConj(parseExpr(spec))) {
+    for (const clause of splitConj(parseSpec(spec))) {
       const resolved = resolveExpr(clause, clauseCtx);
       result.push(resolved);
       clauseCtx = collectAndChainNarrowings(resolved, clauseCtx);
@@ -2621,24 +2626,24 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
     case "ghostLet": {
       const specCtx = { ...ctx, inSpec: true };
       // Handle new Set<T>() / new Map<K,V>() constructors
-      const collMatch = s.init.match(/^new\s+(Set|Map)<(.+)>\(\)$/);
+      const collMatch = typeof s.init === "string" ? s.init.match(/^new\s+(Set|Map)<(.+)>\(\)$/) : null;
       const collTsType = collMatch ? `${collMatch[1]}<${collMatch[2]}>` : null;
       const init = collMatch && collTsType
         ? resolveExpr({ kind: "emptyCollection", collectionType: collMatch[1] as "Set" | "Map", tsType: collTsType, type: parseSpecType(collTsType), fromSpec: true }, specCtx)
-        : resolveExpr(parseExpr(s.init), specCtx);
+        : resolveExpr(parseSpec(s.init), specCtx);
       const ty = s.tsType ? parseSpecType(s.tsType) : init.ty;
       return [{ kind: "ghostLet", name: s.name, ty, init }, extend(ctx.env, s.name, ty)];
     }
 
     case "ghostAssign": {
       const specCtx = { ...ctx, inSpec: true };
-      const value = resolveExpr(parseExpr(s.value), specCtx);
+      const value = resolveExpr(parseSpec(s.value), specCtx);
       return [{ kind: "ghostAssign", target: s.target, value }, ctx.env];
     }
 
     case "assert": {
       const specCtx = { ...ctx, inSpec: true };
-      const expr = resolveExpr(parseExpr(s.expr), specCtx);
+      const expr = resolveExpr(parseSpec(s.expr), specCtx);
       return [{ kind: "assert", expr, assumed: s.assumed }, ctx.env];
     }
   }
@@ -2934,7 +2939,7 @@ export function resolveModule(raw: RawModule): TModule {
         return resolveSpec(s, ctx);
       } catch (e) {
         const reason = e instanceof Error ? e.message : String(e);
-        throw new Error(`extern ${ext.qualified}: //@ ${kind} ${s}: ${reason}`);
+        throw new Error(`extern ${ext.qualified}: //@ ${kind} ${typeof s === "string" ? s : JSON.stringify(s)}: ${reason}`);
       }
     });
     return {

@@ -6,6 +6,7 @@
  */
 
 import type { SourceFile } from "ts-morph";
+import type { RawModule } from "./rawir.js";
 import { existsSync, mkdirSync, readFileSync } from "fs";
 import { execFileSync } from "child_process";
 import { createRequire } from "module";
@@ -26,8 +27,12 @@ import { RunLog, resolveLogDir, runLogEnabled, safely } from "./run-log.js";
 import { runRuns } from "./runs-command.js";
 import { runGuard } from "./guard-command.js";
 import { SourceProjects } from "./source-projects.js";
+import { isExternalSource, loadExternalSource, sourceBase } from "./frontend.js";
+import { setUserNames } from "./names.js";
+import { setStructuralEquality } from "./resolve.js";
 import {
   loadConfigOptions,
+  loadFrontends,
   parseFileOptions,
   resolveDafnyArtifactDir,
   resolveDafnyProofFiles,
@@ -282,8 +287,10 @@ function runConfig(filePath: string | undefined, configPath?: string): void {
 
   const sourcePath = path.resolve(filePath);
   if (!existsSync(sourcePath)) throw new Error(`File not found: ${sourcePath}`);
-  const sourceText = readFileSync(sourcePath, "utf8");
-  const { options, configFile } = effectiveOptions(sourcePath, sourceText, configPath);
+  // HOOK(external-frontend): a non-TS source's file options come from its envelope.
+  const { options, configFile } = isExternalSource(sourcePath)
+    ? loadExternal(sourcePath, configPath)
+    : effectiveOptions(sourcePath, readFileSync(sourcePath, "utf8"), configPath);
   const artifactDir = resolveDafnyArtifactDir(sourcePath, configFile, options);
   console.log(JSON.stringify({ configFile, options, artifactDir }, null, 2));
 }
@@ -355,36 +362,28 @@ function runFile(
     process.exit(1);
   }
 
-  const sourceFile = projects.load(absPath);
-
-  const fullText = sourceFile.getFullText();
-  const { options, configFile } = effectiveOptions(absPath, fullText, configPath);
+  // Frontend: source → Raw IR plus the file-level directives. TypeScript is
+  // built in; HOOK(external-frontend) — any other source arrives as a Raw IR
+  // envelope (frontend.ts), and from here on the pipeline is identical.
+  const front = isExternalSource(absPath)
+    ? loadExternal(absPath, configPath)
+    : extractTypeScript(absPath, configPath, projects);
+  const { options, configFile, displayName, base } = front;
+  setStructuralEquality(front.structuralEquality);
+  const backendDirective = front.backend;
+  const leanModuleOverride = front.leanModule;
   // Checked here, for every command, so a bad LSC_RUN_LOG fails like a bad config value.
   const runLogOn = runLogEnabled(options["run-log"], process.env.LSC_RUN_LOG);
 
   // Check //@ backend directive — skip if backend doesn't match.
   // `extract` and `info` are backend-neutral and always run.
-  const backendDirective = fullText.match(/\/\/@ backend (\w+)/);
-  if (cmd !== "extract" && cmd !== "info" && backendDirective && backendDirective[1] !== backend) {
-    console.log(`Skipped: ${path.basename(filePath)} (//@ backend ${backendDirective[1]}, current: ${backend})`);
+  if (cmd !== "extract" && cmd !== "info" && backendDirective && backendDirective !== backend) {
+    console.log(`Skipped: ${path.basename(filePath)} (//@ backend ${backendDirective}, current: ${backend})`);
     return;
   }
 
-  // `//@ lean-module <name>` overrides the Lean module base (default: file
-  // basename). Lean module names are flat/global, so two identically-named
-  // `.ts` files (e.g. an in-place fork's duplicated `compaction.ts`) would emit
-  // colliding `foo.types`/`foo.def` modules; this gives one a distinct base so
-  // both can be separate Lean libraries. Lean-only — Dafny is unaffected.
-  const leanModuleDirective = fullText.match(/\/\/@ lean-module ([A-Za-z0-9_.\-]+)/);
-  const leanModuleOverride = leanModuleDirective ? leanModuleDirective[1] : undefined;
-
-  // Validate the actual dependency graph, not unrelated files in the tsconfig.
-  // Library selection may differ; only the string model changes contract meaning.
-  const validateDependency = stringModelValidator(sourceFile, options, configPath);
-  validateDependency(sourceFile);
-
-  // Extract: ts-morph → Raw IR
-  const raw = extractModule(sourceFile, options, validateDependency);
+  // Extract after the backend check, so a skipped file is never extracted.
+  const raw = front.extract();
 
   if (cmd === "extract") {
     console.log(JSON.stringify(raw, null, 2));
@@ -392,7 +391,7 @@ function runFile(
   }
 
   if (cmd === "info" && !typedInfo) {
-    const outPath = path.join(path.dirname(absPath), `${path.basename(filePath, ".ts")}.ts.json`);
+    const outPath = path.join(path.dirname(absPath), `${isExternalSource(absPath) ? displayName : `${base}.ts`}.json`);
     runInfo(raw, outPath);
     return;
   }
@@ -416,17 +415,16 @@ function runFile(
       if (typesFile) typesFile = peepholeModule(typesFile, "dafny");
       defFile = peepholeModule(defFile, "dafny");
       const merged = { ...defFile, decls: [...(typesFile?.decls ?? []), ...defFile.decls] };
-      emitDafnyFile(merged, path.basename(filePath), options);
+      emitDafnyFile(merged, displayName, options);
       dafnyInfo = { emittedNames: Object.fromEntries(emittedNameMap()) };
     } catch (err) {
       dafnyInfo = { error: err instanceof Error ? err.message : String(err) };
     }
-    runTypedInfo(raw, typed, lscVersion(), backendDirective ? backendDirective[1] : null, options, dafnyInfo);
+    runTypedInfo(raw, typed, lscVersion(), backendDirective, options, dafnyInfo);
     return;
   }
 
   const dir = path.dirname(absPath);
-  const base = path.basename(filePath, ".ts");
 
   // ── Dafny backend ─────────────────────────────────────────
   if (backend === "dafny") {
@@ -435,7 +433,7 @@ function runFile(
     defFile = peepholeModule(defFile, "dafny");
     const allDecls = [...(typesFile?.decls ?? []), ...defFile.decls];
     const merged = { ...defFile, decls: allDecls };
-    const text = emitDafnyFile(merged, path.basename(filePath), options);
+    const text = emitDafnyFile(merged, displayName, options);
     const artifactDir = resolveDafnyArtifactDir(absPath, configFile, options);
     const genPath = path.join(artifactDir, `${base}.dfy.gen`);
     const dfyPath = path.join(artifactDir, `${base}.dfy`);
@@ -502,6 +500,69 @@ function runFile(
   }
   console.error(`Unknown command: ${cmd}`);
   process.exit(1);
+}
+
+interface LoadedSource {
+  extract: () => RawModule;
+  options: LscOptions;
+  configFile: string | null;
+  backend: string | null;
+  leanModule: string | undefined;
+  displayName: string;
+  /** Artifact base name: `foo` for `foo.ts`, `foo.py`, `foo.rawir.json`. */
+  base: string;
+  structuralEquality: boolean;
+}
+
+/** The built-in TypeScript frontend: ts-morph extraction plus `//@ ` directives. */
+function extractTypeScript(absPath: string, configPath: string | undefined, projects: SourceProjects): LoadedSource {
+  const sourceFile = projects.load(absPath);
+
+  const fullText = sourceFile.getFullText();
+  const { options, configFile } = effectiveOptions(absPath, fullText, configPath);
+
+  // `//@ lean-module <name>` overrides the Lean module base (default: file
+  // basename). Lean module names are flat/global, so two identically-named
+  // `.ts` files (e.g. an in-place fork's duplicated `compaction.ts`) would emit
+  // colliding `foo.types`/`foo.def` modules; this gives one a distinct base so
+  // both can be separate Lean libraries. Lean-only — Dafny is unaffected.
+  const leanModuleDirective = fullText.match(/\/\/@ lean-module ([A-Za-z0-9_.\-]+)/);
+  const leanModuleOverride = leanModuleDirective ? leanModuleDirective[1] : undefined;
+
+  const extract = () => {
+    // Validate the actual dependency graph, not unrelated files in the tsconfig.
+    // Library selection may differ; only the string model changes contract meaning.
+    const validateDependency = stringModelValidator(sourceFile, options, configPath);
+    validateDependency(sourceFile);
+
+    // Extract: ts-morph → Raw IR
+    return extractModule(sourceFile, options, validateDependency);
+  };
+  const backendMatch = fullText.match(/\/\/@ backend (\w+)/);
+  return {
+    extract, options, configFile,
+    backend: backendMatch ? backendMatch[1] : null,
+    leanModule: leanModuleOverride,
+    displayName: path.basename(absPath),
+    base: path.basename(absPath, ".ts"),
+    structuralEquality: false,
+  };
+}
+
+/** HOOK(external-frontend): a Raw IR envelope, read directly or from a
+ *  configured frontend command. Its directives layer over lemmascript.json
+ *  exactly like `//@ option` lines do for a TypeScript source. */
+function loadExternal(absPath: string, configPath?: string): LoadedSource {
+  const loaded = loadConfigOptions(absPath, configPath);
+  const front = loadExternalSource(absPath, loadFrontends(loaded.configFile));
+  setUserNames(front.identifiers);
+  const options = resolveOptions({ ...loaded.explicit, ...front.fileOptions }, absPath);
+  return {
+    extract: () => front.raw, options, configFile: loaded.configFile,
+    // Lean module names come from the file stem (`foo.py` → `foo`), never the full name.
+    backend: front.backend, leanModule: front.leanModule ?? sourceBase(absPath), displayName: front.displayName,
+    base: sourceBase(absPath), structuralEquality: front.structuralEquality,
+  };
 }
 
 try {
