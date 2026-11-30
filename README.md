@@ -20,7 +20,7 @@ The frontend models Python semantics, not JavaScript: `//` and `%` floor, ints a
 
 The frontend needs a few small, generic engine patches in `tools/src`, marked `HOOK(external-frontend)`. This fork carries them on top of upstream; they are not part of upstream LemmaScript.
 
-**Upstream compatibility:** Based on LemmaScript v0.6.5 (upstream commit `ffc07fc`).
+**Upstream compatibility:** Based on LemmaScript v0.6.17 (upstream commit `111dd61`).
 
 ## Examples and Case Studies
 

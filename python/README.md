@@ -32,4 +32,6 @@ Python semantics are modelled as Python, not JavaScript: `//` and `%` floor, int
 - The results are equal.
 - Every `ensures` holds on the real result.
 
+**Proof files.** As for TypeScript, `foo.dfy` is the generated `foo.dfy.gen` plus additions only, and `lsc check` rejects added `assume`, `expect`, `{:axiom}`, `{:verify false}`, `decreases *` and added `requires` in a generated header. After the Python source changes, run `lsc regen --backend=dafny foo.py` (a three-way merge that keeps proof additions); never delete `foo.dfy`. `foo.dfy.base` and `foo.dfy.merged` are merge-recovery files and stay out of version control.
+
 Layout: `lemmascript_python/` (extractor; `difftest/` is the harness), `examples/` (verified examples, listed in `LemmaScript-files.txt`), `tests/` (unit, golden `.dfy.gen`, verification and differential tests).
