@@ -265,7 +265,8 @@ class FunctionLowerer:
         if colon:
             assert declared_ty is not None
             ty = declared_ty
-            if self.lookup(name) is not None:
+            # Visible, or still declared in the model (a loop variable after its loop).
+            if self.lookup(name) is not None or self.declared(name) is not None:
                 raise UnsupportedError(f"ghost variable '{name}' would shadow the variable '{name}' that is already "
                                        "bound here; use a new name", a.line, a.col)
             self.check_type(vty, ty, a, f"ghost '{name}' is declared '{ty}' and is assigned")
@@ -553,6 +554,8 @@ class FunctionLowerer:
         """Bind a desugared loop's counter (re-using a previous Raw IR declaration of it)."""
         prior = self.declared(name)
         visible = self.lookup(name)
+        if self.is_ghost(name):
+            raise UnsupportedError(f"ghost variable '{name}' cannot be a loop variable; use a new name", line)
         if visible is not None and visible != INT:
             raise UnsupportedError(f"loop variable '{name}' was a '{visible}'", line)
         self.frames[-1].names[name] = INT

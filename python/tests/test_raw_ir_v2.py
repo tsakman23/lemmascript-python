@@ -309,6 +309,14 @@ def test_nested_comprehension_binders_are_distinct() -> None:
     ("def f(x: int) -> int:\n    #@ ghost x: int = 0\n    return 1\n", "ghost variable 'x' would shadow", 2),
     ("def f(x: int) -> int:\n    y = 1\n    if x > 0:\n        #@ ghost y: int = 0\n        pass\n    return y\n",
      "ghost variable 'y' would shadow", 4),
+    # A finished loop's counter is unreadable in Python but still declared in the model.
+    ("def f(n: int) -> int:\n    s = 0\n    for i in range(n):\n        s += 1\n    #@ ghost i: int = 0\n    return s\n",
+     "ghost variable 'i' would shadow", 5),
+    # A loop counter may not be a ghost (code would assign it).
+    ("def f(n: int) -> int:\n    s = 0\n    #@ ghost i: int = 0\n    for i in range(n):\n        s += 1\n    return s\n",
+     "ghost variable 'i' cannot be a loop variable", 4),
+    ("def f(xs: list[int]) -> int:\n    s = 0\n    #@ ghost i: int = 0\n    for i, x in enumerate(xs):\n        s += x\n"
+     "    return s\n", "ghost variable 'i' cannot be a loop variable", 4),
 ])
 def test_shadowing_is_rejected(src: str, msg: str, line: int) -> None:
     with pytest.raises(UnsupportedError) as exc:
