@@ -6,6 +6,8 @@ from typing import Any
 from conftest import extract, fn
 
 V = lambda n: {"kind": "var", "name": n}  # noqa: E731
+INT = {"kind": "int"}
+BOOL = {"kind": "bool"}
 N = lambda v: {"kind": "num", "value": v}  # noqa: E731
 
 
@@ -35,7 +37,7 @@ def clamp(x: int, lo: int, hi: int) -> int:
 def test_envelope_header() -> None:
     env = extract(CLAMP, "clamp.py")
     assert env["format"] == "lemmascript-raw-ir"
-    assert env["version"] == 1
+    assert env["version"] == 2  # structured-Ty Raw IR (LemmaScript >= 0.6.17)
     assert env["source"] == "clamp.py"
     assert env["producer"]["name"] == "lemmascript-python"
     assert env["directives"] == {"backend": None, "options": {"safe-slice": True}, "leanModule": None,
@@ -49,9 +51,10 @@ def test_envelope_header() -> None:
 def test_signature_and_contracts() -> None:
     f = fn(CLAMP)
     assert f["name"] == "clamp" and f["exported"] is True
-    assert f["params"] == [{"name": "x", "tsType": "int"}, {"name": "lo", "tsType": "int"}, {"name": "hi", "tsType": "int"}]
+    assert f["params"] == [{"name": "x", "tsType": "int", "type": INT}, {"name": "lo", "tsType": "int", "type": INT},
+                           {"name": "hi", "tsType": "int", "type": INT}]
     assert f["tsParams"] == [{"kind": "simple", "binds": [p]} for p in ("x", "lo", "hi")]
-    assert f["returnType"] == "int"
+    assert f["returnType"] == "int" and f["returnTy"] == INT
     assert f["requires"] == [B("<=", V("lo"), V("hi"))]
     # Chained comparison splits into a conjunction.
     assert f["ensures"] == [B("&&", B("<=", V("lo"), {"kind": "result"}), B("<=", {"kind": "result"}, V("hi")))]
@@ -75,6 +78,7 @@ def test_private_names_are_not_exported() -> None:
 def test_bool_type_and_operators() -> None:
     f = fn("def f(a: bool, b: bool, x: int, y: int) -> bool:\n    return (a and not b) or x == y or x != y\n")
     assert f["params"][0]["tsType"] == "boolean" and f["returnType"] == "boolean"
+    assert f["params"][0]["type"] == BOOL and f["params"][2]["type"] == INT and f["returnTy"] == BOOL
     assert ret(f["body"][0]) == B("||", B("||", B("&&", V("a"), {"kind": "unop", "op": "!", "expr": V("b")}),
                                          B("===", V("x"), V("y"))), B("!==", V("x"), V("y")))
 
@@ -99,8 +103,10 @@ def test_builtins_abs_min_max() -> None:
 def test_locals_assign_and_augassign() -> None:
     f = fn("def f(a: int) -> int:\n    r = a\n    t: int = 1\n    r += t\n    r //= 2\n    return r\n")
     b = f["body"]
-    assert b[0] == {"kind": "let", "name": "r", "mutable": True, "tsType": "int", "init": V("a"), "line": 2}
-    assert b[1] == {"kind": "let", "name": "t", "mutable": False, "tsType": "int", "init": N(1), "line": 3}
+    assert b[0] == {"kind": "let", "name": "r", "mutable": True, "tsType": "int", "type": INT, "init": V("a"),
+                    "line": 2}
+    assert b[1] == {"kind": "let", "name": "t", "mutable": False, "tsType": "int", "type": INT, "init": N(1),
+                    "line": 3}
     assert b[2] == {"kind": "assign", "target": "r", "value": B("+", V("r"), V("t")), "line": 4}
     assert b[3] == {"kind": "assign", "target": "r", "value": B("floordiv", V("r"), N(2)), "line": 5}
 

@@ -52,6 +52,10 @@ def test_list_types() -> None:
     f = fn("def f(xs: list[int], bs: list[bool], g: list[list[int]]) -> list[int]:\n    return xs\n")
     assert [p["tsType"] for p in f["params"]] == ["int[]", "boolean[]", "int[][]"]
     assert f["returnType"] == "int[]"
+    arr = lambda t: {"kind": "array", "elem": t}  # noqa: E731
+    INT, BOOL = {"kind": "int"}, {"kind": "bool"}
+    assert [p["type"] for p in f["params"]] == [arr(INT), arr(BOOL), arr(arr(INT))]
+    assert f["returnTy"] == arr(INT)
 
 
 def test_python_files_always_use_clamping_slices() -> None:
@@ -101,16 +105,16 @@ def test_min_max_of_a_list() -> None:
 
 def test_comprehensions_become_filter_and_map() -> None:
     f = fn("def f(xs: list[int]) -> list[int]:\n    return [x * 2 for x in xs if x > 0]\n")
-    lam = lambda body, ty: {"kind": "lambda", "params": [{"name": "x", "tsType": "int"}], "body": body,  # noqa: E731
-                            "returnTsType": ty}
+    lam = lambda body, ty: {"kind": "lambda", "params": [{"name": "x", "tsType": "int", "type": {"kind": "int"}}],  # noqa: E731
+                            "body": body, "returnTsType": ty, "returnTy": {"kind": {"boolean": "bool"}.get(ty, ty)}}
     assert ret(f["body"][0]) == M(M(V("xs"), "filter", lam(B(">", V("x"), N(0)), "boolean")), "map",
                                   lam(B("*", V("x"), N(2)), "int"))
 
 
 def test_all_any_in_code() -> None:
     f = fn("def f(xs: list[int]) -> bool:\n    return all(x > 0 for x in xs) or any(x == 3 for x in xs)\n")
-    lam = lambda body: {"kind": "lambda", "params": [{"name": "x", "tsType": "int"}], "body": body,  # noqa: E731
-                        "returnTsType": "boolean"}
+    lam = lambda body: {"kind": "lambda", "params": [{"name": "x", "tsType": "int", "type": {"kind": "int"}}],  # noqa: E731
+                        "body": body, "returnTsType": "boolean", "returnTy": {"kind": "bool"}}
     assert ret(f["body"][0]) == B("||", M(V("xs"), "every", lam(B(">", V("x"), N(0)))),
                                   M(V("xs"), "some", lam(B("===", V("x"), N(3)))))
 
@@ -175,7 +179,8 @@ def test_for_range_desugars_to_a_counted_while() -> None:
            "        s += i\n"
            "    return s\n")
     b = f["body"]
-    assert b[1] == {"kind": "let", "name": "i", "mutable": True, "tsType": "int", "init": N(1), "line": 3}
+    assert b[1] == {"kind": "let", "name": "i", "mutable": True, "tsType": "int", "type": {"kind": "int"}, "init": N(1),
+                    "line": 3}
     w = b[2]
     assert w["kind"] == "while" and w["cond"] == B("<", V("i"), V("n"))
     # Automatic, always-true bound invariant first, then the user's.
@@ -208,7 +213,7 @@ def test_for_enumerate_and_for_in() -> None:
     w = b[2]
     assert w["cond"] == B("<", V("i"), LEN("xs"))
     assert w["invariants"][0] == B("&&", B("<=", N(0), V("i")), B("<=", V("i"), LEN("xs")))
-    assert w["body"][0] == {"kind": "let", "name": "x", "mutable": False, "tsType": "int",
+    assert w["body"][0] == {"kind": "let", "name": "x", "mutable": False, "tsType": "int", "type": {"kind": "int"},
                             "init": {"kind": "index", "obj": V("xs"), "idx": V("i")}, "line": 3}
     fo = b[3]
     assert fo["kind"] == "forof" and fo["names"] == ["y"] and fo["iterable"] == V("xs")
@@ -227,6 +232,7 @@ def test_break_assert_and_ghost() -> None:
            "        #@ ghost seen = seen + 1\n"
            "    return r\n")
     b = f["body"]
+    # Ghost lets keep a parseSpecType-valid type string and carry no structured Ty.
     assert b[1] == {"kind": "ghostLet", "name": "seen", "tsType": "int", "init": N(0), "line": 3}
     w = b[4]
     assert w["body"][0] == {"kind": "assert", "expr": B(">=", V("i"), N(0)), "line": 5}
@@ -257,6 +263,7 @@ def test_in_place_updates_of_a_fresh_local() -> None:
            "    return ys\n")
     b = f["body"]
     assert b[0] == {"kind": "let", "name": "ys", "mutable": True, "tsType": "int[]",
+                    "type": {"kind": "array", "elem": {"kind": "int"}},
                     "init": {"kind": "arrayLiteral", "elems": []}, "line": 2}
     assert b[2]["body"][0] == {"kind": "expr", "expr": M(V("ys"), "push", V("x")), "line": 5}
     assert b[3] == {"kind": "assign", "target": "zs", "value": M(V("zs"), "with", N(7 - 7), N(7)), "line": 6}

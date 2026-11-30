@@ -94,6 +94,8 @@ A differential harness backs this up. It runs the original Python against the co
 
 **Scoping.** Python variables are function-scoped, but the model's are block-scoped. So a variable must be first assigned at a level that encloses every use. For example, write `y = 0` before an `if` that sets `y` in each branch.
 
+No binding may shadow another. A comprehension variable, quantified variable or ghost may not reuse a name visible where it is bound (`[x for x in x]` is rejected). Python also keeps a comprehension variable apart from a module function of the same name, and from a local bound elsewhere in the function. In those cases the model renames the variable (`[f + 1 for f in f(xs)]` binds `f2`), so the generated Dafny shows the new name.
+
 **Calls inside `and` / `or` / conditional expressions.** The engine may evaluate a call to a loop-bearing function before the short-circuit test, even though Python would skip it. This never makes a proof wrong, but it can make one fail spuriously, with a precondition or termination error for a call Python never makes. Bind the call to a variable inside an `if` instead.
 
 **Must return.** A function with a non-`None` return type must return or raise on every path. Python would silently return `None`, which the model could not represent.
@@ -110,6 +112,8 @@ A differential harness backs this up. It runs the original Python against the co
 
   A loop over any other expression (`for x in xs[:]`) iterates a snapshot.
 - Nested loops may not share a loop variable.
+
+The engine also checks this independently: it rejects an in-place change to a list while another live variable may refer to it (a *live-alias mutation*). A copy (`list(xs)`, `[x for x in xs]`) counts as a new list. The engine's check is conservative in one case the rules above allow: a loop over an element of a list (`for x in grid[i]`) may not modify `grid`. Iterate a copy instead: `for x in list(grid[i])`.
 
 ## The annotation layer
 

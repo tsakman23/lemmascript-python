@@ -1,13 +1,21 @@
 """Types of the supported subset and their Raw IR spellings.
 
-Raw IR carries types as TypeScript type strings, parsed by the engine's
-``parseTsType``. Python ``int`` maps to the engine's ``int`` (an unbounded
-integer, exactly Python's semantics) rather than TS ``number``.
+Raw IR (envelope version 2) carries each type twice: as type text
+(``tsType``/``returnType``, for display and for the spec-type parser) and as a
+structured ``Ty`` object (``type``/``returnTy``), which is what the engine
+resolves. ``PyType.raw`` is the text and ``PyType.ty`` the ``Ty``. Python
+``int`` maps to the engine's ``int`` (an unbounded integer, exactly Python's
+semantics) rather than TS ``number``.
+
+Text that the engine parses itself (quantifier ``varType``, ghost-let
+``tsType``) must stay valid for its ``parseSpecType``: ``int``, ``nat``,
+``boolean``, ``int[]`` — never ``bool`` or ``list[int]``.
 """
 from __future__ import annotations
 
 import ast
 from dataclasses import dataclass
+from typing import Any
 
 from lemmascript_python.errors import UnsupportedError
 
@@ -30,6 +38,26 @@ class PyType:
             assert self.elem is not None
             return f"{self.elem.raw}[]"
         return {"int": "int", "bool": "boolean", "none": "void"}[self.kind]
+
+    @property
+    def ty(self) -> dict[str, Any]:
+        """The Raw IR structured type (the engine's ``Ty``, tools/src/typedir.ts)."""
+        if self.kind == "list":
+            assert self.elem is not None
+            return {"kind": "array", "elem": self.elem.ty}
+        return {"int": {"kind": "int"}, "bool": {"kind": "bool"}, "none": {"kind": "void"}}[self.kind]
+
+    @property
+    def known(self) -> bool:
+        """The type is fully known (no spec-only ``any`` inside), so it has a Raw IR spelling."""
+        if self.kind == "list":
+            assert self.elem is not None
+            return self.elem.known
+        return self.kind != "any"
+
+    def typed(self) -> dict[str, Any]:
+        """``tsType`` and ``type`` fields for a Raw IR node declaring this type."""
+        return {"tsType": self.raw, "type": self.ty}
 
     @property
     def is_list(self) -> bool:

@@ -103,6 +103,8 @@ class _Frame:
     #: Names with a Raw IR `let` in this block (a loop variable stays declared after its loop).
     declared: dict[str, PyType] = field(default_factory=dict)
     ghosts: set[str] = field(default_factory=set)
+    #: Binders (comprehension, quantifier) whose Raw IR name differs from the Python one.
+    renames: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -177,6 +179,32 @@ class FunctionLowerer:
                 return f.names[name]
         return None
 
+    def ir_name(self, name: str) -> str:
+        """The Raw IR spelling of the visible binding ``name``."""
+        for f in reversed(self.frames):
+            if name in f.names:
+                return f.renames.get(name, name)
+        return name
+
+    def binder(self, name: str, scope: list[ast.expr]) -> str:
+        """The Raw IR name for a comprehension or quantifier variable ``name``.
+
+        The engine assumes no binding in a function shadows another, and emits a
+        comprehension over ``xs`` as ``x in xs`` without renaming (upstream PR #377).
+        A binder visible as another binding is rejected by the callers; one that
+        Python keeps apart because it lives in its own scope gets a fresh,
+        deterministic name instead: a module function or a name used in ``scope``
+        (the iterable, which Python evaluates outside the comprehension), and in
+        code also any local of the function (TypeScript's block scoping makes the
+        TS extractor rename a callback parameter named like a later local too).
+        Spec binders keep their spelling otherwise, as upstream resolve does.
+        """
+        mentioned = {n.id for e in scope for n in ast.walk(e) if isinstance(n, ast.Name)}
+        clash = name in self.functions or name in mentioned
+        if not self.in_spec:
+            clash = clash or name in self.local_names or name in self.params
+        return self.fresh(name) if clash else name
+
     def declared(self, name: str) -> PyType | None:
         for f in reversed(self.frames):
             if name in f.declared:
@@ -237,6 +265,9 @@ class FunctionLowerer:
         if colon:
             assert declared_ty is not None
             ty = declared_ty
+            if self.lookup(name) is not None:
+                raise UnsupportedError(f"ghost variable '{name}' would shadow the variable '{name}' that is already "
+                                       "bound here; use a new name", a.line, a.col)
             self.check_type(vty, ty, a, f"ghost '{name}' is declared '{ty}' and is assigned")
             self.frames[-1].names[name] = ty
             self.frames[-1].declared[name] = ty
@@ -398,7 +429,7 @@ class FunctionLowerer:
             return {"kind": "assign", "target": name, "value": value, "line": s.lineno}
         self.frames[-1].declared[name] = ty
         self.taken.add(name)
-        return {"kind": "let", "name": name, "mutable": self.binding_counts[name] > 1, "tsType": ty.raw,
+        return {"kind": "let", "name": name, "mutable": self.binding_counts[name] > 1, **ty.typed(),
                 "init": value, "line": s.lineno}
 
     def aug_assign(self, s: ast.AugAssign) -> Raw:
@@ -530,7 +561,7 @@ class FunctionLowerer:
             return {"kind": "assign", "target": name, "value": init, "line": line}
         self.frames[-1].declared[name] = INT
         self.taken.add(name)
-        return {"kind": "let", "name": name, "mutable": True, "tsType": "int", "init": init, "line": line}
+        return {"kind": "let", "name": name, "mutable": True, **INT.typed(), "init": init, "line": line}
 
     def stable(self, node: ast.expr, body: list[ast.stmt], target: str) -> bool:
         """``node`` evaluates to the same value throughout the loop: a literal, or a name that
@@ -550,7 +581,7 @@ class FunctionLowerer:
             return raw
         name = self.fresh(base)
         self.frames[-1].declared[name] = INT
-        out.append({"kind": "let", "name": name, "mutable": False, "tsType": "int", "init": raw, "line": line})
+        out.append({"kind": "let", "name": name, "mutable": False, **INT.typed(), "init": raw, "line": line})
         return var(name)
 
     def for_(self, s: ast.For, boundary: int) -> list[Raw]:
@@ -620,7 +651,7 @@ class FunctionLowerer:
         else:
             snap = self.fresh(f"{x}_iter")
             self.frames[-1].declared[snap] = sty
-            out.append({"kind": "let", "name": snap, "mutable": False, "tsType": sty.raw, "init": seq, "line": line})
+            out.append({"kind": "let", "name": snap, "mutable": False, **sty.typed(), "init": seq, "line": line})
             seq = var(snap)
         invariants, decreases, done_with = self.loop_specs(s)
         if decreases is not None:
@@ -664,7 +695,7 @@ class FunctionLowerer:
             self.loop_vars.add(x)
             if xty.is_list:
                 self.bindings.setdefault(x, []).append(_Binding(False, s, loop=True))
-            pre.append({"kind": "let", "name": x, "mutable": False, "tsType": xty.raw, "init": init, "line": s.lineno})
+            pre.append({"kind": "let", "name": x, "mutable": False, **xty.typed(), "init": init, "line": s.lineno})
         try:
             body = self.body(s.body, s.lineno, boundary)
         finally:
@@ -826,7 +857,7 @@ class FunctionLowerer:
                 raise _err(f"ghost variable '{n}' cannot be used in code", node)
             if ty.is_list and not self.in_spec:
                 self.uses.setdefault(n, []).append(_Use(share, node))
-            return var(n), ty
+            return var(self.ir_name(n)), ty
         if self.in_spec and n == "result":
             if not self.allow_result:
                 raise _err("'result' is only valid in '#@ ensures'", node)
@@ -999,10 +1030,12 @@ class FunctionLowerer:
             raise _err(f"comprehension variable '{x}' shadows an existing name; use a new name", node)
         return gen, x
 
-    def lambda_(self, x: str, xty: PyType, body: ast.expr, as_cond: bool) -> Typed:
+    def lambda_(self, x: str, ir_x: str, xty: PyType, body: ast.expr, as_cond: bool) -> Typed:
         self.push()
         self.frames[-1].names[x] = xty
         self.frames[-1].declared[x] = xty
+        if ir_x != x:
+            self.frames[-1].renames[x] = ir_x
         try:
             if as_cond:
                 raw, ty = self.cond(body), BOOL
@@ -1010,8 +1043,13 @@ class FunctionLowerer:
                 raw, ty = self.expr(body)
         finally:
             self.frames.pop()
-        return {"kind": "lambda", "params": [{"name": x, "tsType": xty.raw}], "body": raw,
-                "returnTsType": ty.raw}, ty
+        # A spec-only pass-through call (a ghost function from the .dfy) has no
+        # known type: leave the type out and let the engine infer it.
+        param: Raw = {"name": ir_x, **(xty.typed() if xty.known else {})}
+        lam: Raw = {"kind": "lambda", "params": [param], "body": raw}
+        if ty.known:
+            lam["returnTsType"], lam["returnTy"] = ty.raw, ty.ty
+        return lam, ty
 
     def iter_source(self, gen: ast.comprehension, node: ast.AST) -> Typed:
         it = gen.iter
@@ -1033,14 +1071,17 @@ class FunctionLowerer:
         gen, x = self.comprehension(node)
         seq, sty = self.iter_source(gen, node)
         assert sty.elem is not None
+        ir_x = self.binder(x, [gen.iter])
         cond = self.guard(gen)
         out = seq
         if cond is not None:
-            lam, _ = self.lambda_(x, sty.elem, cond, as_cond=True)
+            lam, _ = self.lambda_(x, ir_x, sty.elem, cond, as_cond=True)
             out = method(out, "filter", lam)
         if isinstance(node.elt, ast.Name) and node.elt.id == x:
-            return out, sty
-        lam, ety = self.lambda_(x, sty.elem, node.elt, as_cond=False)
+            # `[x for x in xs]` builds a new list equal to xs: a clone, as `list(xs)`
+            # (with a guard it is a `filter` call, already a fresh value).
+            return (_clone(out) if cond is None else out), sty
+        lam, ety = self.lambda_(x, ir_x, sty.elem, node.elt, as_cond=False)
         return method(out, "map", lam), list_of(ety)
 
     def all_any(self, name: str, node: ast.Call) -> Typed:
@@ -1051,6 +1092,7 @@ class FunctionLowerer:
         cond = self.guard(gen)
         it = gen.iter
         is_range = isinstance(it, ast.Call) and isinstance(it.func, ast.Name) and it.func.id == "range"
+        ir_x = self.binder(x, [it])
         if self.in_spec:
             # Specs: a bounded quantifier, the form the prover reasons with best.
             self.push()
@@ -1062,23 +1104,27 @@ class FunctionLowerer:
                     lo = self.expr(it.args[0])[0] if len(it.args) == 2 else num(0)
                     hi = self.expr(it.args[-1])[0]
                     xty, vt = INT, "int"
-                    domain = [binop("<=", lo, var(x)), binop("<", var(x), hi)]
+                    domain = [binop("<=", lo, var(ir_x)), binop("<", var(ir_x), hi)]
                 else:
                     seq, sty = self.expr(it, share=False)
                     if not sty.is_list:
                         raise _err(f"cannot iterate over '{sty}'", node)
                     assert sty.elem is not None
+                    if not sty.elem.known:
+                        raise _err("cannot infer the element type to quantify over; annotate it", node)
                     xty, vt = sty.elem, sty.elem.raw
-                    domain = [method(seq, "includes", var(x))]
+                    domain = [method(seq, "includes", var(ir_x))]
                 self.frames[-1].names[x] = xty
+                if ir_x != x:
+                    self.frames[-1].renames[x] = ir_x
                 if cond is not None:
                     domain.append(self.cond(cond))
                 body = self.cond(g.elt)
             finally:
                 self.frames.pop()
             if name == "all":
-                return {"kind": "forall", "var": x, "varType": vt, "body": binop("==>", conj(domain), body)}, BOOL
-            return {"kind": "exists", "var": x, "varType": vt, "body": conj([*domain, body])}, BOOL
+                return {"kind": "forall", "var": ir_x, "varType": vt, "body": binop("==>", conj(domain), body)}, BOOL
+            return {"kind": "exists", "var": ir_x, "varType": vt, "body": conj([*domain, body])}, BOOL
         seq, sty = self.iter_source(gen, node)
         assert sty.elem is not None
         pred: ast.expr
@@ -1089,7 +1135,7 @@ class FunctionLowerer:
             ast.fix_missing_locations(pred)
         else:
             pred = g.elt
-        lam, _ = self.lambda_(x, sty.elem, pred, as_cond=True)
+        lam, _ = self.lambda_(x, ir_x, sty.elem, pred, as_cond=True)
         return method(seq, "every" if name == "all" else "some", lam), BOOL
 
     # ── calls ────────────────────────────────────────────────
@@ -1135,7 +1181,10 @@ class FunctionLowerer:
             raw, ty = self.expr(node.args[0], share=False)
             if len(node.args) != 1 or not ty.is_list:
                 raise _err("list(...) is supported on a list (a copy)", node)
-            return raw, ty  # a copy is the same value in the model
+            # A copy is the same value in the model. Python allocates a new list, so
+            # mark it as a clone: the engine's live-alias check must not treat the
+            # copy as an alias of its source (as `[...xs]` in TypeScript).
+            return _clone(raw), ty
         if name in ("min", "max") and len(node.args) == 1:
             raw, ty = self.expr(node.args[0], share=False)
             if not (ty.is_list and ty.elem == INT):
@@ -1204,13 +1253,16 @@ class FunctionLowerer:
         else:
             kty = from_type_text(ty_text, node.lineno)
             vt = kty.raw
+        ir_k = self.binder(k, [])
         self.push()
         self.frames[-1].names[k] = kty
+        if ir_k != k:
+            self.frames[-1].renames[k] = ir_k
         try:
             body = self.cond(node.args[1])
         finally:
             self.frames.pop()
-        return {"kind": kind, "var": k, "varType": vt, "body": body}, BOOL
+        return {"kind": kind, "var": ir_k, "varType": vt, "body": body}, BOOL
 
     # ── specs ────────────────────────────────────────────────
 
@@ -1255,6 +1307,14 @@ class FunctionLowerer:
                 if u.shared:
                     raise _err(f"'{name}' is modified in place, so it cannot be shared: store or pass "
                                f"a copy instead (e.g. list({name}))", u.node)
+
+
+def _clone(raw: Raw) -> Raw:
+    """Mark ``raw``, the model of a new list equal to its value, as a fresh clone where the
+    engine's alias analysis would otherwise read it as the same object (var/field/index/call)."""
+    if raw["kind"] in ("var", "field", "index", "call"):
+        return {**raw, "freshClone": True}
+    return raw
 
 
 def _is_fresh(node: ast.expr) -> bool:

@@ -23,7 +23,8 @@ from lemmascript_python.pytypes import from_annotation
 from lemmascript_python.reserved import reserved_reason
 
 RAW_IR_FORMAT = "lemmascript-raw-ir"
-RAW_IR_VERSION = 1
+#: Envelope version 2: every type-bearing node carries a structured ``Ty`` (LemmaScript >= 0.6.17).
+RAW_IR_VERSION = 2
 
 #: Modules whose imports carry no runtime behaviour the model must know about.
 ALLOWED_IMPORTS = frozenset({"__future__", "typing", "typing_extensions"})
@@ -346,9 +347,10 @@ class _Module:
             "name": fn.name,
             "exported": not fn.name.startswith("_"),
             "typeParams": [],
-            "params": [{"name": n, "tsType": t.raw} for n, t in sig.params],
+            "params": [{"name": n, **t.typed()} for n, t in sig.params],
             "tsParams": [{"kind": "simple", "binds": [n]} for n, _ in sig.params],
             "returnType": sig.returns.raw,
+            "returnTy": sig.returns.ty,
             "requires": requires,
             "ensures": ensures,
             "contract": contract,

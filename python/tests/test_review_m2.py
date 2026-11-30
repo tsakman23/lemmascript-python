@@ -28,7 +28,8 @@ def V(n: str) -> dict[str, Any]:
 # S1. A range bound that names the loop variable is evaluated before the counter is set.
 def test_range_bound_naming_the_loop_variable_is_bound_once() -> None:
     b = fn("def f(n: int) -> int:\n    c = 0\n    for n in range(n):\n        c += 1\n    return c\n")["body"]
-    assert b[1] == {"kind": "let", "name": "n_stop", "mutable": False, "tsType": "int", "init": V("n"), "line": 3}
+    assert b[1] == {"kind": "let", "name": "n_stop", "mutable": False, "tsType": "int", "type": {"kind": "int"},
+                    "init": V("n"), "line": 3}
     assert b[3]["cond"] == {"kind": "binop", "op": "<", "left": V("n"), "right": V("n_stop")}
 
 
