@@ -12,14 +12,17 @@ test suite and the examples extract:
 """
 from __future__ import annotations
 
+import json
+import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from conftest import extract, fn, run_lsc
+from conftest import LSC, REPO, extract, fn, run_lsc
 from lemmascript_python.errors import UnsupportedError
 from lemmascript_python.pytypes import BOOL, INT, NONE, list_of
+from lemmascript_python.reserved import PREAMBLE_NAMES
 
 HERE = Path(__file__).resolve().parent
 CORPUS = sorted((HERE.parent / "examples").glob("*.py")) + sorted((HERE / "golden").glob("*.py")) \
@@ -317,6 +320,22 @@ def test_ghost_after_its_scope_and_sibling_lets_are_not_shadowing() -> None:
     env = extract("def f(x: int) -> int:\n    if x > 0:\n        #@ ghost y: int = 0\n        z = 1\n    else:\n"
                   "        z = 2\n    y = 2\n    return y\n")
     assert all_errors(env) == []
+
+
+# ── reserved names follow the engine's preamble ──────────────────────
+
+@pytest.mark.lsc
+def test_reserved_names_cover_every_preamble_helper(tmp_path: Path) -> None:
+    """A user name equal to a Dafny preamble helper would resolve to the helper. The
+    v0.6.17 preambles added helpers (CallbackIndices, TruncReal, ...) the list lacked."""
+    if not Path(LSC[0]).exists():
+        pytest.skip("lsc not installed (run npm ci at the repository root)")
+    script = tmp_path / "names.ts"
+    script.write_text(f'import {{ DAFNY_HELPER_NAMES }} from "{REPO / "tools" / "src" / "dafny-emit.ts"}";\n'
+                      "console.log(JSON.stringify([...DAFNY_HELPER_NAMES]));\n")
+    r = subprocess.run([LSC[0], str(script)], capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0, r.stderr
+    assert set(json.loads(r.stdout)) - PREAMBLE_NAMES == set()
 
 
 # ── the engine's live-alias check on frontend output ─────────────────

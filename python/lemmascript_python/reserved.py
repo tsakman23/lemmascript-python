@@ -8,17 +8,23 @@ engine's meaning instead of the Python one.
 """
 from __future__ import annotations
 
-ENGINE_NAMES = frozenset({"undefined", "null", "this", "Math", "Std", "Option", "Some", "None", "Unknown"})
+ENGINE_NAMES = frozenset({"undefined", "null", "this", "Math", "Std", "Option", "Some", "None", "Unknown", "Nullish"})
 
+#: Every function, predicate, lemma and method the Dafny preambles declare
+#: (``DAFNY_HELPER_NAMES`` in tools/src/dafny-emit.ts; a test keeps them in sync).
 PREAMBLE_NAMES = frozenset({
-    "BitAnd", "BitOr", "CeilReal", "FloorDiv", "FloorMod", "FloorReal", "IntToString", "IsJSWhitespace",
-    "JSFloorDiv", "JSRem", "JSStringLt", "JSTruncDiv", "MathAbs", "MathMax", "MathMin", "MaxOfSeq",
-    "MaxOfSeqConcat", "MinOfSeq", "MinOfSeqConcat", "NatToString", "NormalizeSliceIndex", "Perm", "Pow2",
-    "SafeSlice", "SeqAll", "SeqFilter", "SeqFilterSome", "SeqFind", "SeqFindIndex", "SeqFindIndexFrom",
-    "SeqFindLast", "SeqFindLastIndex", "SeqFlatten", "SeqFoldLeft", "SeqIndexOf", "SeqIndexOfFrom",
-    "SeqJoin", "SeqSort", "SeqSortBy", "SetFromSeq", "SetToSeq", "StringFromCharCode", "StringIndexOf",
-    "StringIndexOfFrom", "StringIndexOfFromN", "StringRepeat", "StringSplit", "StringToLower",
-    "StringToUpper", "StringTrim", "StringTrimLeft", "StringTrimRight",
+    "AsciiToLower", "AsciiToUpper", "BitAnd", "BitOr", "CallbackIndices", "CeilReal", "FloorDiv", "FloorMod",
+    "FloorReal", "IntToString", "IsJSWhitespace", "IsSafeIntegerReal", "JSFloorDiv", "JSRem", "JSStringLt",
+    "JSTruncDiv", "MathAbs", "MathAbsReal", "MathMax", "MathMaxReal", "MathMin", "MathMinReal", "MaxOfSeq",
+    "MaxOfSeqConcat", "MaxOfSeqReal", "MaxOfSeqRealConcat", "MinOfSeq", "MinOfSeqConcat", "MinOfSeqReal",
+    "MinOfSeqRealConcat", "NatToString", "NormalizeSliceIndex", "Perm", "Pow2", "SafeSlice", "SeqAll",
+    "SeqFilter", "SeqFilterSome", "SeqFind", "SeqFindIndex", "SeqFindIndexFrom", "SeqFindLast",
+    "SeqFindLastIndex", "SeqFlatten", "SeqFoldLeft", "SeqIndexOf", "SeqIndexOfFrom", "SeqIntToReal",
+    "SeqJoin", "SeqSort", "SeqSortBy", "SetFromSeq", "SetToSeq", "StringEndsWithAt", "StringFromCharCode",
+    "StringIndexOf", "StringIndexOfFrom", "StringIndexOfFromN", "StringIsAscii", "StringLastIndexOf",
+    "StringLastIndexOfFrom", "StringMatchesAt", "StringRepeat", "StringSearchPosition", "StringSplit",
+    "StringStartsWithAt", "StringToLower", "StringToUpper", "StringTrim", "StringTrimLeft", "StringTrimRight",
+    "TruncReal",
 })
 
 RESERVED = ENGINE_NAMES | PREAMBLE_NAMES
