@@ -1432,6 +1432,9 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         // division in JS (3n / 2n === 1n), so keep it integer.
         ty = (isBigInt(left.ty) || isBigInt(right.ty)) ? { kind: "int", big: true } : { kind: "real" };
       }
+      // HOOK(external-frontend): floored integer division/modulo (e.g. Python `//`, `%`).
+      // Always `int`: `nat` operands can yield a negative result (`3 % -2 === -1`).
+      else if (e.op === "floordiv" || e.op === "floormod") ty = { kind: "int" };
       else if (["+", "-", "*", "%"].includes(e.op)) {
         ty = (left.ty.kind === "real" || right.ty.kind === "real") ? { kind: "real" } : left.ty;
       }

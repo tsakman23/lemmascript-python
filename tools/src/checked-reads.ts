@@ -17,7 +17,7 @@
 import type { TExpr, TFunction, TModule, TStmt, Ty } from "./typedir.js";
 import type { FieldInfo, TypeDeclInfo } from "./types.js";
 
-const ARITH = new Set(["+", "-", "*", "/", "%", "**"]);
+const ARITH = new Set(["+", "-", "*", "/", "%", "**", "floordiv", "floormod"]);  // HOOK(external-frontend): floored ops
 
 interface Scope {
   /** Storage types for variables and `someMatch`-bound paths. */

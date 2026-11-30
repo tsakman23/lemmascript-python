@@ -73,7 +73,7 @@ interface Ctx {
   out: NarrowViolation[];
 }
 
-const ARITH = new Set(["+", "-", "*", "/", "%", "**"]);
+const ARITH = new Set(["+", "-", "*", "/", "%", "**", "floordiv", "floormod"]);  // HOOK(external-frontend): floored ops
 const RELATIONAL = new Set(["<", "<=", ">", ">="]);
 // Operators `transform` lowers as a match when exactly one side is typed optional.
 const COMPARISON = new Set([...RELATIONAL, "===", "!=="]);
