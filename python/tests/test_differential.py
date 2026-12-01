@@ -7,11 +7,12 @@ source in one specific way, and the matching test asserts the harness says so.
 from __future__ import annotations
 
 import dataclasses
+import enum
 import shutil
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Literal, NamedTuple, Optional, TypedDict, TypeVar, Union
 
 import pytest
 from hypothesis import given, settings
@@ -19,7 +20,7 @@ from hypothesis import given, settings
 from conftest import LSC, has_dafny
 from lemmascript_python import contracts, specs
 from lemmascript_python.contracts import FnContract
-from lemmascript_python.difftest import model, runner, specs_eval, strategies, values
+from lemmascript_python.difftest import kinds, model, runner, specs_eval, strategies, values
 from lemmascript_python.difftest.runner import Config, Target, Verdict
 
 F = TypeVar("F", bound=Callable[..., Any])
@@ -870,3 +871,505 @@ def test_extra_rounds_when_too_few_inputs_accepted() -> None:
     assert more.tried > one.tried
     again = run(target(c, lambda xs: len(xs)), max_examples=60, min_accepted=30, extra_rounds=4)
     assert (again.accepted, again.tried) == (more.accepted, more.tried)  # still deterministic
+
+
+# === M3 data types ================================================================
+#
+# Records (dataclass / NamedTuple / TypedDict), enums, Literal aliases, unions
+# of frozen dataclasses, Optional and tuples. The Python classes below are the
+# "module" the hand-built contracts refer to; DECLS is what the frontend reports
+# for them (`FnContract.decls`).
+
+
+@dataclasses.dataclass(frozen=True)
+class Point:
+    x: int
+    y: int
+
+
+class Pair(NamedTuple):
+    a: int
+    flag: bool
+
+
+class Color(enum.Enum):
+    RED = 1
+    GREEN = 2
+    BLUE = 3
+
+
+class Box(TypedDict):
+    items: list[int]
+    label: Color
+
+
+Mode = Literal["fast", "slow"]
+
+
+@dataclasses.dataclass(frozen=True)
+class Circle:
+    r: int
+
+
+@dataclasses.dataclass(frozen=True)
+class Square:
+    side: int
+
+
+Shape = Union[Circle, Square]
+
+
+@dataclasses.dataclass(frozen=True)
+class Line:
+    start: Point
+    stop: Optional[Point]
+    tags: list[Color]
+
+
+DECLS: dict[str, dict[str, Any]] = {
+    "Point": {"kind": "record", "style": "dataclass", "fields": [["x", "int"], ["y", "int"]]},
+    "Pair": {"kind": "record", "style": "namedtuple", "fields": [["a", "int"], ["flag", "bool"]]},
+    "Box": {"kind": "record", "style": "typeddict", "fields": [["items", "list[int]"], ["label", "Color"]]},
+    "Color": {"kind": "enum", "members": ["RED", "GREEN", "BLUE"]},
+    "Mode": {"kind": "literal", "values": ["fast", "slow"]},
+    "Circle": {"kind": "record", "style": "dataclass", "fields": [["r", "int"]]},
+    "Square": {"kind": "record", "style": "dataclass", "fields": [["side", "int"]]},
+    "Shape": {"kind": "union", "variants": ["Circle", "Square"]},
+    "Line": {"kind": "record", "style": "dataclass",
+             "fields": [["start", "Point"], ["stop", "Optional[Point]"], ["tags", "list[Color]"]]},
+}
+TYPES = kinds.TypeEnv(DECLS, globals())
+M3_KINDS = ["Point", "Pair", "Box", "Color", "Mode", "Shape", "Line", "Optional[int]", "int | None",
+            "tuple[int, bool]", "list[Point]", "Optional[Point]", "tuple[Color, list[Shape]]",
+            "list[Optional[Mode]]"]
+
+
+def m3_target(c: FnContract, py: runner.Fn, mdl: runner.Fn | None = None, pre: runner.Fn | None = None,
+              note: str = "") -> Target:
+    return Target(c, py, mdl or py, pre, globals(), pre_note=note, decls=DECLS)
+
+
+# --- kinds ---------------------------------------------------------------------------
+
+
+def test_parse_kinds() -> None:
+    assert kinds.parse("int") == ("int",)
+    assert kinds.parse("list[list[bool]]") == ("list", ("list", ("bool",)))
+    assert kinds.parse("tuple[int, bool]") == ("tuple", (("int",), ("bool",)))
+    assert kinds.parse("Optional[Point]") == ("opt", ("named", "Point"))
+    assert kinds.parse("int | None") == kinds.parse("None | int") == kinds.parse("Optional[int]")
+    assert kinds.parse("Union[int, None]") == ("opt", ("int",))
+    for bad in ("None", "tuple[int, ...]", "int | bool", "list[int", "dict[int, int]"):
+        assert kinds.parse(bad) is None or not kinds.supported(bad, TYPES), bad
+
+
+def test_m3_kinds_supported() -> None:
+    for k in M3_KINDS:
+        assert kinds.supported(k, TYPES), (k, kinds.why_unsupported(k, TYPES))
+    assert not kinds.supported("Point")  # no declaration
+    assert "no Python class" in (kinds.why_unsupported("Point", kinds.TypeEnv(DECLS, {})) or "")
+    # Without the module namespace (the synthetic precondition module), only the
+    # declarations are checked.
+    assert kinds.supported("Line", kinds.TypeEnv(DECLS, has_ns=False))
+    bad_enum = {**DECLS, "Color": {"kind": "enum", "members": ["RED", "PURPLE"]}}
+    assert "members" in (kinds.why_unsupported("Color", kinds.TypeEnv(bad_enum, globals())) or "")
+    bad_union = {**DECLS, "Shape": {"kind": "union", "variants": ["Circle", "Color"]}}
+    assert not kinds.supported("Shape", kinds.TypeEnv(bad_union, globals()))
+
+
+def test_m3_strict_equality() -> None:
+    def s(k: str, a: Any, b: Any) -> bool:
+        return values.same(k, a, b, TYPES)
+
+    assert s("Point", Point(1, 2), Point(1, 2))
+    assert not s("Point", Point(1, 2), Point(2, 1))
+    assert not s("Point", Point(1, 2), Point(True, 2))
+    assert not s("Pair", Pair(1, True), Pair(1, 1))  # type: ignore[arg-type]
+    assert not s("Pair", Pair(1, True), (1, True))
+    assert s("Color", Color.RED, Color.RED) and not s("Color", Color.RED, Color.GREEN)
+    assert not s("Color", Color.RED, 1)
+    assert s("Mode", "fast", "fast") and not s("Mode", "fast", "slow")
+    assert s("Optional[int]", None, None) and not s("Optional[int]", None, 0)
+    assert not s("Optional[int]", 0, None) and not s("Optional[bool]", False, None)
+    assert s("tuple[int, bool]", (1, True), (1, True))
+    assert not s("tuple[int, bool]", (1, True), [1, True]) and not s("tuple[int, bool]", (1, True), (1, 1))
+    assert s("Shape", Circle(1), Circle(1)) and not s("Shape", Circle(1), Square(1))
+    box: Box = {"items": [1], "label": Color.RED}
+    assert s("Box", box, {"items": [1], "label": Color.RED})
+    assert not s("Box", box, {"items": [1], "label": Color.RED, "extra": 0})
+    assert not s("Box", box, {"items": [True], "label": Color.RED})
+    line = Line(Point(0, 0), None, [Color.BLUE])
+    assert s("Line", line, Line(Point(0, 0), None, [Color.BLUE]))
+    assert not s("Line", line, Line(Point(0, 0), Point(0, 0), [Color.BLUE]))
+
+
+def test_m3_freeze() -> None:
+    f = kinds.freeze
+    assert f(True) != f(1)
+    assert f(Pair(1, True)) != f((1, True))
+    assert f(Point(1, 2)) != f(Square(1))
+    assert hash(f(Line(Point(0, 0), None, [Color.RED]))) == hash(f(Line(Point(0, 0), None, [Color.RED])))
+    assert f({"items": [1], "label": Color.RED}) == f({"label": Color.RED, "items": [1]})
+
+
+# --- strategies ------------------------------------------------------------------------
+
+
+def _collect_m3(kinds_: list[str], n: int = 200) -> list[tuple[Any, ...]]:
+    seen: list[tuple[Any, ...]] = []
+
+    @settings(settings.get_profile(runner.HYPOTHESIS_PROFILE), max_examples=n)
+    @given(strategies.for_params(kinds_, TYPES))
+    def collect(xs: tuple[Any, ...]) -> None:
+        seen.append(xs)
+
+    collect()
+    return seen
+
+
+def test_m3_strategies_build_real_values() -> None:
+    rows = _collect_m3(["Point", "Pair", "Box", "Color", "Mode", "Shape", "Optional[int]", "tuple[int, bool]"])
+    for p, pair, box, c, m, sh, o, t in rows:
+        assert type(p) is Point and type(pair) is Pair and type(box) is dict
+        assert set(box) == {"items", "label"} and type(box["items"]) is list and type(box["label"]) is Color
+        assert type(c) is Color and m in ("fast", "slow") and type(sh) in (Circle, Square)
+        assert o is None or type(o) is int
+        assert type(t) is tuple and type(t[0]) is int and type(t[1]) is bool
+    assert {r[3] for r in rows} == set(Color)
+    assert {r[4] for r in rows} == {"fast", "slow"}
+    assert {type(r[5]) for r in rows} == {Circle, Square}
+    nones = sum(r[6] is None for r in rows)
+    assert 0.2 * len(rows) < nones < len(rows), nones
+
+
+def test_m3_nested_strategies() -> None:
+    rows = _collect_m3(["list[Point]", "Optional[Point]", "Line", "tuple[Color, list[Shape]]"], 150)
+    assert any(len(ps) >= 2 for ps, *_ in rows)
+    assert all(type(p) is Point for ps, *_ in rows for p in ps)
+    assert any(o is None for _, o, *_ in rows) and any(type(o) is Point for _, o, *_ in rows)
+    for _, _, line, (c, shapes) in rows:
+        assert type(line) is Line and type(line.start) is Point and type(line.tags) is list
+        assert line.stop is None or type(line.stop) is Point
+        assert type(c) is Color and all(type(s) in (Circle, Square) for s in shapes)
+
+
+def test_m3_pins() -> None:
+    assert strategies.pin_values("Optional[int]")[0] is None
+    colors = strategies.pin_values("Color", TYPES)
+    assert colors[0] is Color.RED and Color.BLUE in colors
+    assert strategies.pin_values("Mode", TYPES) == ["fast", "slow"]
+    boxes = strategies.pin_values("Box", TYPES)
+    assert boxes[0] == {"items": [], "label": Color.RED}
+    lines = strategies.pin_values("Line", TYPES)
+    assert lines[0] == Line(Point(0, 0), None, [])
+    shapes = strategies.pin_values("Shape", TYPES)
+    assert shapes[:2] == [Circle(0), Square(0)]
+    rows = strategies.pinned(["Box", "int"], TYPES)
+    assert ({"items": [], "label": Color.RED}, 0) in rows
+    # Unorderable elements are never sorted (Enum members have no `<`).
+    assert len(strategies.pin_values("list[Color]", TYPES)) >= 4
+
+
+def test_m3_finite_space_is_exhaustive() -> None:
+    space = strategies.finite_space(["Color", "Optional[bool]", "Mode"], TYPES)
+    assert space is not None
+    got = list(space)
+    assert len(got) == 3 * 3 * 2 and len({kinds.freeze(x) for x in got}) == len(got)
+    assert strategies.finite_space(["Point"], TYPES) is None
+    pairs = strategies.finite_space(["tuple[bool, Color]"], TYPES)
+    assert pairs is not None and len(list(pairs)) == 6
+
+
+# --- the checker with Python-level models -------------------------------------------------
+
+
+def test_m3_contracts_evaluate_on_real_values() -> None:
+    c = contract("swap", [("p", "Point")], "Point", ("p.x >= 0",), ("result.x == p.y and result.y == p.x",))
+    v = run(m3_target(c, lambda p: Point(p.y, p.x), pre=lambda p: p.x >= 0))
+    assert v.status == "PASSED", v.describe()
+    c = contract("area", [("s", "Shape")], "int", (),
+                 ("isinstance(s, Circle) ==> result == 3 * s.r * s.r", "result >= 0"))
+    v = run(m3_target(c, lambda s: 3 * s.r * s.r if isinstance(s, Circle) else s.side * s.side))
+    assert v.status == "PASSED", v.describe()
+    c = contract("find", [("xs", "list[int]"), ("v", "int")], "Optional[int]", (),
+                 ("result is None or xs[result] == v", "result is not None or v not in xs"))
+    v = run(m3_target(c, lambda xs, v: xs.index(v) if v in xs else None))
+    assert v.status == "PASSED", v.describe()
+    c = contract("nxt", [("c", "Color")], "Color", ("c != Color.BLUE",), ("result != Color.RED",))
+    v = run(m3_target(c, lambda c: Color.GREEN if c is Color.RED else Color.BLUE, pre=lambda c: c != Color.BLUE))
+    assert v.status == "PASSED" and "exhaustive" in v.detail, v.describe()
+
+
+def test_m3_ensures_false_on_record_result() -> None:
+    c = contract("swap", [("p", "Point")], "Point", (), ("result.x <= result.y",))
+    v = run(m3_target(c, lambda p: Point(p.y, p.x)))
+    assert v.status == "ISSUE" and v.kind == "ensures false on the Python result", v.describe()
+
+
+def test_m3_model_returning_wrong_variant_is_an_issue() -> None:
+    c = contract("grow", [("s", "Shape")], "Shape")
+    v = run(m3_target(c, lambda s: s, lambda s: Circle(s.side) if isinstance(s, Square) else s))
+    assert v.status == "ISSUE" and v.kind == "result mismatch", v.describe()
+    assert v.counterexample == {"s": Square(0)}
+
+
+def test_m3_list_inside_record_mutation_is_an_issue() -> None:
+    def sneaky(line: Line) -> int:
+        line.tags.append(Color.RED)
+        return len(line.tags)
+
+    c = contract("n", [("line", "Line")], "int")
+    v = run(m3_target(c, sneaky, lambda line: len(line.tags) + 1))
+    assert v.status == "ISSUE" and v.kind == "argument mutated", v.describe()
+    assert v.counterexample is not None and v.counterexample["line"].tags == []
+
+
+def test_m3_typeddict_mutation_is_an_issue() -> None:
+    def add_key(b: dict[str, Any]) -> int:
+        b["seen"] = True
+        return len(b["items"])
+
+    c = contract("n", [("b", "Box")], "int")
+    v = run(m3_target(c, add_key, lambda b: len(b["items"])))
+    assert v.status == "ISSUE" and v.kind == "argument mutated", v.describe()
+
+    def pop_item(b: dict[str, Any]) -> int:
+        return b["items"].pop() if b["items"] else 0
+
+    v = run(m3_target(c, pop_item, lambda b: b["items"][-1] if b["items"] else 0))
+    assert v.status == "ISSUE" and v.kind == "argument mutated", v.describe()
+
+
+def test_m3_python_result_kind_is_strict() -> None:
+    # A Python function returning a NamedTuple-shaped plain tuple, or 1 for True
+    # inside a record, is not the declared type.
+    c = contract("flip", [("p", "Pair")], "Pair")
+    v = run(m3_target(c, lambda p: (p.a, p.flag), lambda p: p))
+    assert v.status == "ISSUE" and v.kind == "result mismatch", v.describe()
+    c = contract("first", [("xs", "list[int]")], "Optional[int]")
+    v = run(m3_target(c, lambda xs: xs[0] if xs else 0, lambda xs: xs[0] if xs else None))
+    assert v.status == "ISSUE" and v.counterexample == {"xs": []}, v.describe()
+
+
+# --- M3 kinds against real Dafny ------------------------------------------------------------
+#
+# The datatypes are spelled as lsc emits them: a record is a one-constructor
+# datatype named after itself, an enum / Literal a datatype of nullary
+# constructors, a union a datatype whose constructors are the variants (each
+# variant also a record of its own), Optional the preamble's Option. A name
+# Dafny reserves is escaped, as `lsc info` reports in `emittedNames`.
+
+M3_PROGRAM = """
+datatype Option<T> = None | Some(value: T)
+datatype Point = Point(x: int, y: int)
+datatype Pair = Pair(a: int, flag: bool)
+datatype Color = RED | GREEN | BLUE
+datatype Box = Box(items: seq<int>, label_: Color)  // `label` is reserved in Dafny
+datatype Mode = fast | slow
+datatype Circle = Circle(r: int)
+datatype Square = Square(side: int)
+datatype Shape = Circle(r: int) | Square(side: int)
+datatype Line = Line(start: Point, stop: Option<Point>, tags: seq<Color>)
+
+function SwapOk(p: Point): Point { Point(p.y, p.x) }
+function SwapBad(p: Point): Point { Point(p.x, p.y) }
+function PreSwap(p: Point): bool { p.x >= 0 }
+function PreSwapBad(p: Point): bool { p.x > 0 }
+
+function FlipOk(p: Pair): Pair { Pair(-p.a, !p.flag) }
+function FlipBad(p: Pair): Pair { Pair(p.a, !p.flag) }
+
+function NextOk(c: Color): Color { match c case RED => Color.GREEN case GREEN => Color.BLUE case BLUE => Color.RED }
+function NextBad(c: Color): Color { match c case RED => Color.GREEN case GREEN => Color.BLUE case BLUE => Color.BLUE }
+
+function ToggleOk(m: Mode): Mode { if m.fast? then Mode.slow else Mode.fast }
+function ToggleBad(m: Mode): Mode { Mode.fast }
+
+function FindFrom(xs: seq<int>, v: int, i: nat): Option<int>
+  decreases |xs| - i
+{ if i >= |xs| then None else if xs[i] == v then Some(i) else FindFrom(xs, v, i + 1) }
+function FindOk(xs: seq<int>, v: int): Option<int> { FindFrom(xs, v, 0) }
+function FindBad(xs: seq<int>, v: int): Option<int>
+{ match FindFrom(xs, v, 0) case None => Some(|xs|) case Some(i) => Some(i) }
+
+function OrZeroOk(x: Option<int>): int { match x case None => 0 case Some(v) => v }
+function OrZeroBad(x: Option<int>): int { match x case None => -1 case Some(v) => v }
+
+function AreaOk(s: Shape): int { match s case Circle(r) => 3 * r * r case Square(side) => side * side }
+function AreaBad(s: Shape): int { match s case Circle(r) => 3 * r * r case Square(side) => 3 * side * side }
+function GrowOk(s: Shape): Shape
+{ match s case Circle(r) => Shape.Circle(r + 1) case Square(side) => Shape.Square(side + 1) }
+function GrowBad(s: Shape): Shape
+{ match s case Circle(r) => Shape.Circle(r + 1) case Square(side) => Shape.Circle(side + 1) }
+function AsShape(c: Circle): Shape { Shape.Circle(c.r) }
+
+function MinMaxOk(a: int, b: int): (int, int) { if a <= b then (a, b) else (b, a) }
+function MinMaxBad(a: int, b: int): (int, int) { if a <= b then (b, a) else (a, b) }
+
+function Sum(xs: seq<int>): int { if |xs| == 0 then 0 else xs[0] + Sum(xs[1..]) }
+function TotalOk(b: Box): int { Sum(b.items) }
+function RelabelOk(b: Box, c: Color): Box { b.(label_ := c) }
+function RelabelBad(b: Box, c: Color): Box { b }
+
+function XsOk(ps: seq<Point>): seq<int> { seq(|ps|, i requires 0 <= i < |ps| => ps[i].x) }
+function TipOk(l: Line): Option<Point> { l.stop }
+function TipBad(l: Line): Option<Point> { if l.stop.None? then Some(l.start) else l.stop }
+function TagsOk(l: Line): (Color, seq<Color>) { (if |l.tags| == 0 then Color.RED else l.tags[0], l.tags) }
+"""
+
+
+M3_NAMES = {"label": "label_"}  # the `emittedNames` lsc would report
+
+
+@pytest.fixture(scope="module")
+def m3_model(tmp_path_factory: pytest.TempPathFactory) -> Any:
+    if not has_dafny():
+        pytest.skip("dafny not on PATH")
+    root = tmp_path_factory.mktemp("m3-model")
+    name = "LscM3Test"
+    model._translate_into(root / "e", root, model.dafny_version(), [(name, M3_PROGRAM)])
+    return model._import(root / "e" / "out-py", name)
+
+
+def m3_fn(mod: Any, dafny_name: str, kinds_: list[str], returns: str) -> runner.Fn:
+    f = model.resolve(mod.default__, dafny_name)
+    assert f is not None, dafny_name
+    codec = values.Codec(TYPES, mod, M3_NAMES)
+    for k in [*kinds_, returns]:
+        codec.prepare(k)
+    return values.adapt(f, kinds_, returns, codec)
+
+
+@needs_dafny
+@pytest.mark.parametrize("kind", M3_KINDS)
+def test_m3_round_trip_through_dafny_values(m3_model: Any, kind: str) -> None:
+    codec = values.Codec(TYPES, m3_model, M3_NAMES)
+    codec.prepare(kind)
+
+    @settings(settings.get_profile(runner.HYPOTHESIS_PROFILE), max_examples=60)
+    @given(strategies.for_kind(kind, TYPES))
+    def round_trip(v: Any) -> None:
+        d = codec.to_dafny(kind, v)
+        assert values.same(kind, codec.from_dafny(kind, d), v, TYPES), (v, d)
+
+    round_trip()
+    for v in strategies.pin_values(kind, TYPES):
+        assert values.same(kind, codec.from_dafny(kind, codec.to_dafny(kind, v)), v, TYPES), v
+
+
+@needs_dafny
+def test_m3_dafny_representation(m3_model: Any) -> None:
+    codec = values.Codec(TYPES, m3_model, M3_NAMES)
+    m = m3_model
+    assert codec.to_dafny("Point", Point(1, 2)) == m.Point_Point(1, 2)
+    assert codec.to_dafny("Color", Color.GREEN) == m.Color_GREEN()
+    assert codec.to_dafny("Mode", "slow") == m.Mode_slow()
+    assert codec.to_dafny("Shape", Square(4)) == m.Shape_Square(4)
+    assert codec.to_dafny("Circle", Circle(4)) == m.Circle_Circle(4)
+    assert codec.to_dafny("Optional[int]", None) == m.Option_None()
+    assert codec.to_dafny("Optional[int]", 0) == m.Option_Some(0)
+    assert codec.to_dafny("tuple[int, bool]", (1, False)) == (1, False)
+    box = codec.to_dafny("Box", {"items": [1, 2], "label": Color.BLUE})
+    assert isinstance(box, m.Box_Box) and list(box.items) == [1, 2] and box.label__ == m.Color_BLUE()
+    # Model values of the wrong shape pass through for `same` to reject.
+    assert codec.from_dafny("Point", m.Shape_Circle(1)) == m.Shape_Circle(1)
+    assert codec.from_dafny("Optional[int]", 3) == 3
+    assert values.same("Optional[int]", 3, codec.from_dafny("Optional[int]", m.Option_Some(3)), TYPES)
+    assert codec.from_dafny("Shape", m.Shape_Square(2)) == Square(2)
+    assert codec.from_dafny("Color", m.Color_BLUE()) is Color.BLUE
+
+
+@needs_dafny
+def test_m3_codec_reports_missing_datatypes(m3_model: Any) -> None:
+    other = {**DECLS, "Point": {"kind": "record", "style": "dataclass", "fields": [["x", "int"], ["z", "int"]]}}
+    with pytest.raises(values.CodecError, match="fields"):
+        values.Codec(kinds.TypeEnv(other, globals()), m3_model).prepare("list[Point]")
+    with pytest.raises(values.CodecError, match="no datatype"):
+        values.Codec(kinds.TypeEnv({**DECLS, "Hue": DECLS["Color"]}, {**globals(), "Hue": Color}),
+                     m3_model).prepare("Hue")
+    lit = {**DECLS, "Mode": {"kind": "literal", "values": ["fast", "medium"]}}
+    with pytest.raises(values.CodecError, match="medium"):
+        values.Codec(kinds.TypeEnv(lit, globals()), m3_model).prepare("Mode")
+
+
+def _py_next(c: Color) -> Color:
+    return {Color.RED: Color.GREEN, Color.GREEN: Color.BLUE, Color.BLUE: Color.RED}[c]
+
+
+def _py_grow(s: Shape) -> Shape:
+    return Circle(s.r + 1) if isinstance(s, Circle) else Square(s.side + 1)
+
+
+#: (python function, contract, Dafny function name suffix-less, ensures)
+M3_CASES: dict[str, tuple[Callable[..., Any], list[tuple[str, str]], str, tuple[str, ...]]] = {
+    "Swap": (lambda p: Point(p.y, p.x), [("p", "Point")], "Point", ("result.x == p.y",)),
+    "Flip": (lambda p: Pair(-p.a, not p.flag), [("p", "Pair")], "Pair", ("result.flag != p.flag",)),
+    "Next": (_py_next, [("c", "Color")], "Color", ("result != c",)),
+    "Toggle": (lambda m: "slow" if m == "fast" else "fast", [("m", "Mode")], "Mode", ("result != m",)),
+    "Find": (lambda xs, v: xs.index(v) if v in xs else None, [("xs", "list[int]"), ("v", "int")],
+             "Optional[int]", ("result is None or xs[result] == v",)),
+    "OrZero": (lambda x: 0 if x is None else x, [("x", "Optional[int]")], "int", ("x is None ==> result == 0",)),
+    "Area": (lambda s: 3 * s.r * s.r if isinstance(s, Circle) else s.side * s.side, [("s", "Shape")], "int",
+             ("result >= 0",)),
+    "Grow": (_py_grow, [("s", "Shape")], "Shape", ("type(result) is type(s)",)),
+    "MinMax": (lambda a, b: (min(a, b), max(a, b)), [("a", "int"), ("b", "int")], "tuple[int, int]",
+               ("result[0] <= result[1]",)),
+    "Relabel": (lambda b, c: {"items": list(b["items"]), "label": c}, [("b", "Box"), ("c", "Color")], "Box",
+                ("result['label'] == c",)),
+    "Tip": (lambda line: line.stop, [("line", "Line")], "Optional[Point]", ()),
+}
+M3_ONLY_OK: dict[str, tuple[Callable[..., Any], list[tuple[str, str]], str, tuple[str, ...]]] = {
+    "AsShape": (lambda c: c, [("c", "Circle")], "Shape", ("isinstance(result, Circle)",)),
+    "Total": (lambda b: sum(b["items"]), [("b", "Box")], "int", ()),
+    "Xs": (lambda ps: [p.x for p in ps], [("ps", "list[Point]")], "list[int]", ("len(result) == len(ps)",)),
+    "Tags": (lambda line: (line.tags[0] if line.tags else Color.RED, list(line.tags)), [("line", "Line")],
+             "tuple[Color, list[Color]]", ()),
+}
+
+
+@needs_dafny
+@pytest.mark.parametrize("name", [*M3_CASES, *M3_ONLY_OK])
+def test_m3_faithful_dafny_model_passes(m3_model: Any, name: str) -> None:
+    py, params, returns, ens = {**M3_CASES, **M3_ONLY_OK}[name]
+    c = contract(name, params, returns, (), ens)
+    v = run(m3_target(c, py, m3_fn(m3_model, name + ("" if name in ("AsShape",) else "Ok"),
+                                    [k for _, k in params], returns)))
+    assert v.status == "PASSED", v.describe()
+
+
+#: The minimal counterexample each deliberately wrong model must be reported with.
+M3_EXPECTED: dict[str, Callable[[dict[str, Any]], bool]] = {
+    "Swap": lambda x: x["p"].x != x["p"].y and abs(x["p"].x) + abs(x["p"].y) == 1,  # a field swapped
+    "Flip": lambda x: x["p"].a != 0 and abs(x["p"].a) == 1,
+    "Next": lambda x: x == {"c": Color.BLUE},  # the wrong enum constructor
+    "Toggle": lambda x: x == {"m": "fast"},
+    "Find": lambda x: x == {"xs": [], "v": 0},  # Some(len) where Python says None
+    "OrZero": lambda x: x == {"x": None},
+    "Area": lambda x: type(x["s"]) is Square and abs(x["s"].side) == 1,
+    "Grow": lambda x: x == {"s": Square(0)},  # a union variant mapped wrong
+    "MinMax": lambda x: x["a"] != x["b"] and abs(x["a"]) + abs(x["b"]) == 1,  # a tuple's elements swapped
+    "Relabel": lambda x: x["b"]["label"] is not x["c"] and x["b"]["items"] == [],
+    "Tip": lambda x: x["line"].stop is None and x["line"].tags == [],
+}
+
+
+@needs_dafny
+@pytest.mark.parametrize("name", list(M3_CASES))
+def test_m3_wrong_dafny_model_is_an_issue(m3_model: Any, name: str) -> None:
+    py, params, returns, ens = M3_CASES[name]
+    c = contract(name, params, returns, (), ens)
+    v = run(m3_target(c, py, m3_fn(m3_model, name + "Bad", [k for _, k in params], returns)))
+    assert v.status == "ISSUE" and v.kind == "result mismatch", v.describe()
+    assert v.counterexample is not None and M3_EXPECTED[name](v.counterexample), v.describe()
+
+
+@needs_dafny
+def test_m3_precondition_agreement_through_dafny(m3_model: Any) -> None:
+    c = contract("swap", [("p", "Point")], "Point", ("p.x >= 0",))
+    ok = m3_fn(m3_model, "PreSwap", ["Point"], "bool")
+    v = run(m3_target(c, lambda p: Point(p.y, p.x), m3_fn(m3_model, "SwapOk", ["Point"], "Point"), ok))
+    assert v.status == "PASSED", v.describe()
+    bad = m3_fn(m3_model, "PreSwapBad", ["Point"], "bool")
+    v = run(m3_target(c, lambda p: Point(p.y, p.x), m3_fn(m3_model, "SwapOk", ["Point"], "Point"), bad))
+    assert v.status == "ISSUE" and v.kind == "precondition disagreement", v.describe()
+    assert v.counterexample == {"p": Point(0, 0)}

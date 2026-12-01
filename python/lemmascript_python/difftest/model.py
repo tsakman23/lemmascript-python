@@ -27,12 +27,10 @@ texts and the Dafny version.
 from __future__ import annotations
 
 import ast
-import builtins
 import functools
 import hashlib
 import importlib
 import json
-import keyword
 import os
 import re
 import shlex
@@ -50,11 +48,12 @@ from typing import Any
 from lemmascript_python import contracts as contracts_mod
 from lemmascript_python import specs
 from lemmascript_python.contracts import FnContract
+from lemmascript_python.difftest.kinds import TypeEnv, contract_decls, supported
+from lemmascript_python.difftest.names import python_candidates
 from lemmascript_python.difftest.specs_eval import has_quantifier
-from lemmascript_python.difftest.strategies import supported
 
 #: Bump when the wrapping or the synthetic module changes shape.
-FORMAT_VERSION = "3"
+FORMAT_VERSION = "4"
 PRE_PREFIX = "lsc_pre_"
 _VERIFY = re.compile(r"^\s*#@\s*verify\b")
 
@@ -107,10 +106,14 @@ def dafny_version() -> str:
 def dafny_translate(files: list[Path], out: Path, std: bool) -> None:
     """``dafny translate py --no-verify -o <out> files...`` → ``<out>-py/``.
 
-    A module-level function so tests can count calls.
+    Datatype wrapper erasure is off: by default Dafny compiles a datatype with
+    one constructor of one field (a one-field record such as ``Circle(r:
+    int)``) to the bare field value, which would make its runtime shape depend
+    on its arity. Every datatype then keeps its constructor classes (see
+    ``values``). A module-level function so tests can count calls.
     """
-    cmd = ["dafny", "translate", "py", "--no-verify", *(["--standard-libraries"] if std else []),
-           "-o", str(out), *map(str, files)]
+    cmd = ["dafny", "translate", "py", "--no-verify", "--optimize-erasable-datatype-wrapper:false",
+           *(["--standard-libraries"] if std else []), "-o", str(out), *map(str, files)]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=DAFNY_TIMEOUT)
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -125,21 +128,6 @@ def default_cache_dir() -> Path:
 
 
 # --- names ------------------------------------------------------------------
-
-
-def python_candidates(dafny_name: str) -> list[str]:
-    """Names Dafny's Python backend may give a Dafny identifier.
-
-    It doubles underscores (``floor_div`` → ``floor__div``) and appends ``_``
-    to names that clash with Python keywords and builtins (``sorted`` →
-    ``sorted_``). The mangled spelling is tried first: it is unambiguous,
-    because a doubled-underscore source name would itself be doubled again.
-    """
-    mangled = dafny_name.replace("_", "__")
-    out = [mangled, mangled + "_", dafny_name, dafny_name + "_"]
-    if keyword.iskeyword(mangled) or hasattr(builtins, mangled):
-        out.insert(0, mangled + "_")
-    return list(dict.fromkeys(out))
 
 
 def resolve(cls: object, dafny_name: str) -> Callable[..., Any] | None:
@@ -163,7 +151,8 @@ def requires_quantified(c: FnContract) -> bool:
 
 
 def pre_eligible(c: FnContract) -> bool:
-    return all(supported(k) for _, k in c.params) and not requires_quantified(c)
+    types = TypeEnv(contract_decls(c), has_ns=False)
+    return all(supported(k, types) for _, k in c.params) and not requires_quantified(c)
 
 
 def pre_source(source: str, cons: Mapping[str, FnContract]) -> str:

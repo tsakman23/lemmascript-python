@@ -42,6 +42,7 @@ from lemmascript_python import contracts as contracts_mod
 from lemmascript_python.contracts import FnContract
 from lemmascript_python.difftest import model as model_mod
 from lemmascript_python.difftest import strategies, values
+from lemmascript_python.difftest.kinds import TypeEnv, contract_decls
 from lemmascript_python.difftest.specs_eval import Unbounded, compile_spec
 from lemmascript_python.errors import UnsupportedError
 
@@ -111,7 +112,9 @@ class Target:
 
     ``model_fn`` and ``dafny_pre`` take and return Python values (see
     ``values.adapt``). ``dafny_pre`` is None when precondition agreement is not
-    checked; ``pre_note`` then says why, in the verdict.
+    checked; ``pre_note`` then says why, in the verdict. ``decls`` describes
+    the user types the kinds name (default: the contract's own ``decls``);
+    their classes are looked up in ``globals``.
     """
     contract: FnContract
     python_fn: Fn
@@ -119,6 +122,10 @@ class Target:
     dafny_pre: Fn | None
     globals: dict[str, Any]
     pre_note: str = ""
+    decls: Mapping[str, Mapping[str, Any]] | None = None
+
+    def types(self) -> TypeEnv:
+        return TypeEnv(self.decls if self.decls is not None else contract_decls(self.contract), self.globals)
 
 
 class _Finding(Exception):
@@ -182,6 +189,7 @@ class _Checker:
         c = t.contract
         self.names = [n for n, _ in c.params]
         self.kinds = [k for _, k in c.params]
+        self.types = t.types()
         self.requires, self.ensures = clauses(c)
         self.accepted: set[Any] = set()
         self.tried: set[Any] = set()
@@ -246,7 +254,7 @@ class _Checker:
         except BaseException as e:  # SystemExit, KeyboardInterrupt, ... are findings too
             raise _Finding("python raised", xs, f"{c.name} raised {_exc(e)}") from None
         changed = [n for n, k, before, after in zip(self.names, self.kinds, xs, args)
-                   if not values.same(k, before, after)]
+                   if not values.same(k, before, after, self.types)]
         if changed:
             after = ", ".join(f"{n}={a!r}" for n, a in zip(self.names, args) if n in changed)
             raise _Finding("argument mutated", xs, f"{c.name} changed its argument(s): {after} after the call", r)
@@ -256,7 +264,7 @@ class _Checker:
             raise
         except BaseException as e:  # SystemExit, KeyboardInterrupt, ... are findings too
             raise _Finding("model raised", xs, _exc(e), python_result=r) from None
-        if not values.same(c.returns, r, m):
+        if not values.same(c.returns, r, m, self.types):
             raise _Finding("result mismatch", xs,
                            f"Python returned {r!r} ({type(r).__name__}), "
                            f"the model {m!r} ({type(m).__name__})", r, m)
@@ -283,7 +291,7 @@ def check_function(t: Target, cfg: Config) -> Verdict:
         ch = _Checker(t)
     except Unbounded as e:
         return Verdict(c.name, "NOT CHECKED", "", str(e))
-    space = strategies.finite_space(kinds)
+    space = strategies.finite_space(kinds, ch.types)
     need = cfg.min_accepted
     try:
         if space is not None:
@@ -298,7 +306,7 @@ def check_function(t: Target, cfg: Config) -> Verdict:
             # never shrinks an explicit example, and a failure the search also
             # finds is better reported shrunk.
             for rnd in range(1 + cfg.extra_rounds):
-                test: Any = given(strategies.for_params(kinds))(body)
+                test: Any = given(strategies.for_params(kinds, ch.types))(body)
                 test = settings(settings.get_profile(HYPOTHESIS_PROFILE), max_examples=cfg.max_examples)(test)
                 if rnd:
                     # Another fixed seed (it takes precedence over derandomize):
@@ -306,7 +314,7 @@ def check_function(t: Target, cfg: Config) -> Verdict:
                     test = seed(rnd)(test)
                 test()
                 if rnd == 0:
-                    for xs in strategies.pinned(kinds):
+                    for xs in strategies.pinned(kinds, ch.types):
                         ch.run(xs, cfg.call_timeout)
                 if len(ch.accepted) >= need:
                     break
@@ -370,10 +378,11 @@ def check_file(path: str | Path, cfg: Config | None = None) -> list[Verdict]:
     out: list[Verdict] = []
     for name, c in cons.items():
         kinds = [k for _, k in c.params]
-        bad = [k for k in kinds if not strategies.supported(k)]
-        if bad or not strategies.supported(c.returns):
+        types = TypeEnv(contract_decls(c), vars(pymod))
+        why = [w for k in [*kinds, c.returns] if (w := values.why_unsupported(k, types)) is not None]
+        if why:
             out.append(Verdict(name, "NOT CHECKED", "",
-                               f"unsupported kinds (params {bad}, returns {c.returns!r})"))
+                               f"unsupported kinds (params {kinds}, returns {c.returns!r}): {'; '.join(why)}"))
             continue
         py_fn = cfg.python_overrides.get(name) or getattr(pymod, name, None)
         if not callable(py_fn):
@@ -382,7 +391,13 @@ def check_file(path: str | Path, cfg: Config | None = None) -> list[Verdict]:
         pre_fn: Fn | None = None
         pre_note = ""
         try:
-            model_fn = cfg.model_overrides.get(name) or values.adapt(built.model_fn(name), kinds, c.returns)
+            if name in cfg.model_overrides:
+                model_fn = cfg.model_overrides[name]
+            else:
+                codec = values.Codec(types, built.model_module, built.emitted)
+                for k in [*kinds, c.returns]:
+                    codec.prepare(k)
+                model_fn = values.adapt(built.model_fn(name), kinds, c.returns, codec)
             if name in cfg.dafny_pre_overrides:
                 pre_fn = cfg.dafny_pre_overrides[name]
             elif model_mod.requires_quantified(c):
@@ -390,8 +405,14 @@ def check_file(path: str | Path, cfg: Config | None = None) -> list[Verdict]:
             elif built.pre_error is not None:
                 pre_note = f"precondition agreement not checked: {built.pre_error}"
             else:
-                pre_fn = values.adapt(built.pre_fn(name), kinds, "bool")
-        except LookupError as e:
+                pre_codec = values.Codec(types, built.pre_module, built.emitted)
+                try:
+                    for k in kinds:
+                        pre_codec.prepare(k)
+                    pre_fn = values.adapt(built.pre_fn(name), kinds, "bool", pre_codec)
+                except values.CodecError as e:
+                    pre_note = f"precondition agreement not checked: {e}"
+        except LookupError as e:  # values.CodecError included
             out.append(Verdict(name, "NOT CHECKED", "", str(e)))
             continue
         out.append(check_function(Target(c, py_fn, model_fn, pre_fn, vars(pymod), pre_note), cfg))
