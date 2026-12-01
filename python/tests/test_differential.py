@@ -67,9 +67,26 @@ def test_examples_pass(path: Path, cache: Path) -> None:
     verdicts = check(path, cache)
     assert verdicts, f"no functions checked in {path.name}"
     for v in verdicts.values():
+        known = KNOWN_FINDINGS.get((path.parent.name, path.stem, v.function))
+        if known is not None:
+            # A real divergence the harness found and the example still has:
+            # it must keep being reported, exactly so, until it is fixed.
+            kind, text = known
+            assert v.status == "ISSUE" and v.kind == kind and text in v.detail, v.describe()
+            continue
         assert v.status == "PASSED", v.describe()
-        # Small (all-bool or no-argument) spaces are enumerated exhaustively.
+        # Small (finite, e.g. all-bool or no-argument) spaces are enumerated exhaustively.
         assert v.accepted >= Config().min_accepted or "exhaustive" in v.detail, v.describe()
+
+
+#: (directory, module, function) → (finding kind, detail text) for divergences
+#: between a verified example and its Python behaviour that are still open.
+KNOWN_FINDINGS: dict[tuple[str, str, str], tuple[str, str]] = {
+    # `run` recurses n // 4 + 3 times. Dafny proves it for every n >= 0, but
+    # CPython stops at its recursion limit (about 1000 frames): run(RED, 4000)
+    # raises RecursionError. Recursion depth is outside the verification model.
+    ("examples", "traffic_light", "run"): ("python raised", "RecursionError"),
+}
 
 
 @needs_dafny
@@ -180,6 +197,23 @@ def test_slow_inputs_are_skipped_not_passed(cache: Path) -> None:
               call_timeout=0.05, model_overrides={"clamp": slow})["clamp"]
     assert v.status == "NOT CHECKED", v.describe()
     assert v.accepted == 0 and "skipped" in v.detail
+
+
+def test_a_swallowed_timeout_fires_again() -> None:
+    # The alarm can land where it is lost (a `finally`/`except` in user code,
+    # or Hypothesis' gc callback, which only logs exceptions): the limit must
+    # still stop the input, not let it run unbounded.
+    def stubborn(x: int) -> int:
+        try:
+            time.sleep(0.3)
+        except BaseException:  # noqa: S110 - the first alarm is lost here
+            pass
+        time.sleep(0.3)
+        return x
+
+    v = run(target(contract("f", [("x", "int")], "int"), stubborn, lambda x: x),
+            max_examples=3, min_accepted=1, extra_rounds=0, call_timeout=0.02)
+    assert v.status == "NOT CHECKED" and v.accepted == 0 and "skipped" in v.detail, v.describe()
 
 
 def _patch_clamp(monkeypatch: pytest.MonkeyPatch, **extra: tuple[tuple[str, int], ...]) -> None:

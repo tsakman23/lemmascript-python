@@ -154,14 +154,21 @@ def _time_limit(seconds: float | None) -> Iterator[None]:
         yield
         return
 
+    armed = [True]
+
     def on_alarm(signum: int, frame: FrameType | None) -> None:
-        raise _Timeout()
+        if armed[0]:
+            raise _Timeout()
 
     old = signal.signal(signal.SIGALRM, on_alarm)
-    signal.setitimer(signal.ITIMER_REAL, seconds)
+    # The alarm repeats until disarmed: one raised where it is lost (user
+    # code's `except BaseException`, Hypothesis' gc callback, which only logs)
+    # must not let the input run unbounded.
+    signal.setitimer(signal.ITIMER_REAL, seconds, min(seconds, 0.05))
     try:
         yield
     finally:
+        armed[0] = False
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, old)
 
