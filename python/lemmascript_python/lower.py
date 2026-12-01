@@ -858,6 +858,8 @@ class FunctionLowerer:
         if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute):
             recv, meth = c.func.value, c.func.attr
             rty = self.static_type(recv)
+            if rty is not None and rty.kind == "optional" and rty.elem is not None and rty.elem.is_list:
+                raise _err(f"changing an optional list in place ('{ast.unparse(c)}') is not supported", s)
             if rty is not None and rty.is_list:
                 if not isinstance(recv, ast.Name):
                     raise _err(f"nested in-place modification (e.g. 'a[i].{meth}(...)') is not supported", s)
@@ -1400,6 +1402,9 @@ class FunctionLowerer:
             if isinstance(op, (ast.Is, ast.IsNot)):
                 c = self.identity(a, b, op, node)
             elif isinstance(op, (ast.In, ast.NotIn)):
+                if _is_str(a) and lowered[i] is None:
+                    _, rt0 = lower(i + 1)
+                    lower(i, rt0.elem if rt0.is_list else None)
                 l, lt = lower(i)
                 if isinstance(b, ast.List) and lt.widen().kind in ("enum", "literal"):
                     # A literal list of enum members has no element type the engine could read off

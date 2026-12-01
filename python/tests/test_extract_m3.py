@@ -460,6 +460,10 @@ def test_pop_into_a_name_and_as_a_statement_require_a_non_empty_list() -> None:
     (OPT + "def f(x: Optional[int]) -> int:\n    return x + 1\n", "'+' needs 'int', got 'Optional[int]'", 3),
     (OPT + "def f(x: Optional[int]) -> bool:\n    return x < 1\n", "'<' on 'Optional[int]' is not supported", 3),
     (OPT + "def f(x: int) -> int:\n    y = None\n    return x\n", "cannot infer a type for 'y'", 3),
+    (OPT + "def f(o: Optional[list[int]]) -> int:\n    if o is not None:\n        o.append(1)\n    return 0\n",
+     "changing an optional list in place", 4),
+    ("from typing import Literal\nM = Literal['a', 'b']\ndef f(ms: list[M]) -> bool:\n    return 'c' in ms\n",
+     "'c' is not a value of 'M'", 4),
     # tuples
     ("def f(t: tuple[int, int], i: int) -> int:\n    return t[i]\n", "a tuple index must be an integer literal", 2),
     ("def f(t: tuple[int, int]) -> int:\n    return t[2]\n", "tuple index 2 is out of range", 2),
