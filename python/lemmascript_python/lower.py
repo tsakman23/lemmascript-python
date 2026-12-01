@@ -2296,8 +2296,12 @@ def binding_counts(fn: ast.FunctionDef) -> Counter[str]:
             assert isinstance(node.func, ast.Attribute)
             if isinstance(node.func.value, ast.Name):
                 counts[node.func.value.id] += 2  # `x = xs.pop()` changes xs
-        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name is not None:
-            counts[node.name] += 1
+        elif isinstance(node, ast.Match):
+            # Each case binds its captures in its own block, once: a name captured in several
+            # cases is still bound once per run.
+            for name in {n.name for c in node.cases for n in ast.walk(c.pattern)
+                         if isinstance(n, (ast.MatchAs, ast.MatchStar)) and n.name is not None}:
+                counts[name] += 1
         if isinstance(node, ast.Assign):
             for t in node.targets:
                 if isinstance(t, (ast.Tuple, ast.List)):

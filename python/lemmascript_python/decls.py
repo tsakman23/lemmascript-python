@@ -195,6 +195,12 @@ class _Collector:
         if arms is None:
             raise _err(f"type alias '{name}': only 'Literal[...]' and unions of frozen dataclasses are supported",
                        s)
+        if not isinstance(s, ast.TypeAlias):
+            # `Shape = Circle | Square` runs at import: its classes must already exist
+            # (a PEP 695 `type` alias is evaluated lazily).
+            for a in arms:
+                if isinstance(a, ast.Name) and self.types.get(a.id) is None:
+                    raise _err(f"union '{name}' uses '{a.id}' before it is defined (Python raises NameError)", a)
         self.types.add(UserType(name, "union", s.lineno,
                                 variants=[a.id if isinstance(a, ast.Name) else "" for a in arms]))
         self.pending_unions.append((name, arms, s))

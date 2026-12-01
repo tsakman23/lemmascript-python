@@ -389,6 +389,8 @@ def test_pop_into_a_name_and_as_a_statement_require_a_non_empty_list() -> None:
     (POINT + "from typing import NamedTuple\nclass N(NamedTuple):\n    a: int\nU = Point | N\n",
      "every arm must be a frozen dataclass, got 'N'", 9),
     (SHAPES + "Other = Circle | Square\n", "'Circle' is already an arm of the union 'Shape'", 9),
+    (DC + "Shape = Circle | Square\n@dataclass(frozen=True)\nclass Circle:\n    r: int\n",
+     "union 'Shape' uses 'Circle' before it is defined", 2),
     (SHAPES + "def f(c: Circle) -> int:\n    return 0\n", "'Circle' is an arm of the union 'Shape'", 9),
     (SHAPES + "def f(s: Circle | Square) -> int:\n    return 0\n", "name the union to use it", 9),
     ("from typing import Literal\nM = Literal[1, 2]\n", "only string values are supported", 2),
@@ -542,3 +544,12 @@ def test_match_falls_through_like_python_when_no_case_matches() -> None:
     assert fn(ok)["name"] == "f"
     ok_wild = ok.replace("        case Color.GREEN | Color.BLUE:\n", "        case _:\n")
     assert fn(ok_wild)["name"] == "f"
+
+
+def test_a_name_captured_in_several_cases_is_bound_once() -> None:
+    # Sibling cases each bind `h` once: an immutable let, so the function stays pure.
+    src = (DC + "@dataclass(frozen=True)\nclass A:\n    h: int\n@dataclass(frozen=True)\nclass Bx:\n    h: int\n"
+           "U = A | Bx\ndef f(u: U) -> int:\n    match u:\n        case A(h=h):\n            return h\n"
+           "        case Bx(h=h):\n            return h + 1\n")
+    sw = fn(src)["body"][0]
+    assert [c["body"][0]["mutable"] for c in sw["cases"]] == [False, False]
