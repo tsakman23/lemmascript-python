@@ -48,9 +48,8 @@ def run(s: Light, n: int) -> Light:
     """`n` timer ticks: four ticks bring the light back to where it started."""
     #@ requires n >= 0
     #@ ensures n % 4 == 0 ==> result == s
-    #@ decreases n
-    if n == 0:
-        return s
-    if n >= 4:
-        return run(s, n - 4)
-    return run(step(s), n - 1)
+    cur = s
+    for i in range(n % 4):
+        #@ invariant n % 4 == 0 ==> cur == s
+        cur = step(cur)
+    return cur

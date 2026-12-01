@@ -81,12 +81,7 @@ def test_examples_pass(path: Path, cache: Path) -> None:
 
 #: (directory, module, function) → (finding kind, detail text) for divergences
 #: between a verified example and its Python behaviour that are still open.
-KNOWN_FINDINGS: dict[tuple[str, str, str], tuple[str, str]] = {
-    # `run` recurses n // 4 + 3 times. Dafny proves it for every n >= 0, but
-    # CPython stops at its recursion limit (about 1000 frames): run(RED, 4000)
-    # raises RecursionError. Recursion depth is outside the verification model.
-    ("examples", "traffic_light", "run"): ("python raised", "RecursionError"),
-}
+KNOWN_FINDINGS: dict[tuple[str, str, str], tuple[str, str]] = {}
 
 
 @needs_dafny

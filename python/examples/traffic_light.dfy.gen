@@ -62,21 +62,20 @@ lemma on_request_ensures(s: Light)
 {
 }
 
-function run(s: Light, n: int): Light
+method run(s: Light, n: int) returns (res: Light)
   requires (n >= 0)
-  decreases n
+  ensures ((FloorMod(n, 4) == 0) ==> (res == s))
 {
-  if (n == 0) then
-    s
-  else
-    if (n >= 4) then
-      run(s, (n - 4))
-    else
-      run(step(s), (n - 1))
-}
-
-lemma run_ensures(s: Light, n: int)
-  requires (n >= 0)
-  ensures ((FloorMod(n, 4) == 0) ==> (run(s, n) == s))
-{
+  var cur := s;
+  var i_stop := FloorMod(n, 4);
+  var i := 0;
+  while (i < i_stop)
+    invariant (0 <= i)
+    invariant ((i <= i_stop) || (i == 0))
+    invariant ((FloorMod(n, 4) == 0) ==> (cur == s))
+  {
+    cur := step(cur);
+    i := (i + 1);
+  }
+  return cur;
 }

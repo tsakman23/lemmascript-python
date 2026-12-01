@@ -31,7 +31,7 @@ A differential harness backs this up. It runs the original Python against the co
 
 **Status legend.**
 
-- ✅ **supported:** the construct has a golden `.dfy.gen` test, passing differential tests and a verified example. "differential: pending" marks a construct whose golden and example verify but whose differential tests have not landed yet.
+- ✅ **supported:** the construct has a golden `.dfy.gen` test, passing differential tests and a verified example.
 - 🚧 **planned:** the milestone is noted, e.g. `M2`.
 - ❌ **excluded:** rejected by design.
 
@@ -43,11 +43,11 @@ A differential harness backs this up. It runs the original Python against the co
 | `bool` | `bool`. Mixing it with `int` arithmetic or `==` (`True + 1`, `1 == True`) is rejected | `boolean` | ✅ |
 | `#@ type n nat` | non-negative integer. On a parameter it is a precondition (`n >= 0`) | `//@ type n nat` | ✅ |
 | `list[T]` | sequence, with value semantics under the aliasing rule below | `T[]` | ✅ |
-| `tuple[A, B, …]` | tuple of fixed arity (two or more), also when homogeneous: `tuple[int, int]` is not a list | `[A, B]` (TS folds `[number, number]` into `number[]`) | ✅ (differential: pending) |
-| `@dataclass(frozen=True)`, `NamedTuple`, `TypedDict` (total) | record datatype; fields in declaration order | `type R = { … }` | ✅ (differential: pending) |
-| `Enum` (plain), `Literal["a", "b"]` | enum datatype of member names / string values | string-literal union | ✅ (differential: pending) |
-| union of frozen dataclasses (`Shape = Circle \| Square`) | sum datatype, dispatched by class | discriminated union | ✅ (differential: pending) |
-| `Optional[T]` / `T \| None` | option; `None` is the absent value | `T \| undefined` | ✅ (differential: pending) |
+| `tuple[A, B, …]` | tuple of fixed arity (two or more), also when homogeneous: `tuple[int, int]` is not a list | `[A, B]` (TS folds `[number, number]` into `number[]`) | ✅ |
+| `@dataclass(frozen=True)`, `NamedTuple`, `TypedDict` (total) | record datatype; fields in declaration order | `type R = { … }` | ✅ |
+| `Enum` (plain), `Literal["a", "b"]` | enum datatype of member names / string values | string-literal union | ✅ |
+| union of frozen dataclasses (`Shape = Circle \| Square`) | sum datatype, dispatched by class | discriminated union | ✅ |
+| `Optional[T]` / `T \| None` | option; `None` is the absent value | `T \| undefined` | ✅ |
 | `tuple[T, ...]`, `IntEnum`/`StrEnum`/`Flag`, mutable dataclasses, classes with methods, `Optional[Optional[T]]` | — | — | ❌ (M3: rejected) |
 | `dict[K, V]`, `set[T]` | map, set. Iteration order is treated as arbitrary, which is sound | `Map`, `Set` | 🚧 M4 |
 | `str` | string of Unicode scalar values (no lone surrogates) | `string` | 🚧 M4 |
@@ -65,11 +65,11 @@ A differential harness backs this up. It runs the original Python against the co
 | `and`, `or`, `not`, `x if c else y` | boolean logic with Python truthiness. `and`/`or` in a value position need `bool` operands | `&&`, `\|\|`, `!`, `?:` | ✅ |
 | `abs`, `min`, `max`, `bool(x)`, `int(x)` on int | exact | `Math.abs/min/max` | ✅ |
 | `a / b` | — | `/` (real division) | ❌ (produces a float; use `//`) |
-| `is`, `is not` | against `None` (strict test of the absent value), and between members of one enum | `=== undefined` | ✅ (differential: pending) |
-| `==`, `!=` on records, enums, `Literal` values, tuples, optionals | structural equality, between values of the same type (an optional also against its payload: `None == 3` is false). `x == None` is rejected: write `x is None` | `===` (structural for this frontend) | ✅ (differential: pending) |
+| `is`, `is not` | against `None` (strict test of the absent value), and between members of one enum | `=== undefined` | ✅ |
+| `==`, `!=` on records, enums, `Literal` values, tuples, optionals | structural equality, between values of the same type (an optional also against its payload: `None == 3` is false). `x == None` is rejected: write `x is None` | `===` (structural for this frontend) | ✅ |
 | `in`, `not in` on lists | membership | `.includes` | ✅ (dicts, sets, strings: M4) |
-| `xs[i]`, `xs[i] = v` | Python's range, `-len(xs) <= i < len(xs)`, must be proven; a negative index counts from the end. An index that may be negative reads as `i if i >= 0 else len(xs) + i` (so `xs[i - 1]` with `i == 0` is the last element); one known to be non-negative (a literal, `len(…)`, a `nat`, a counter from a non-negative start) reads directly. In specs an index must be proven non-negative | `xs[i]` | ✅ (differential: pending for non-literal negative indices) |
-| `t[k]` on a tuple, `a, b = t` | `k` an integer literal (negative counts from the end); unpacking binds new names only | `t[0]`, `const [a, b] = t` | ✅ (differential: pending) |
+| `xs[i]`, `xs[i] = v` | Python's range, `-len(xs) <= i < len(xs)`, must be proven; a negative index counts from the end. An index that may be negative reads as `i if i >= 0 else len(xs) + i` (so `xs[i - 1]` with `i == 0` is the last element); one known to be non-negative (a literal, `len(…)`, a `nat`, a counter from a non-negative start) reads directly. In specs an index must be proven non-negative | `xs[i]` | ✅ |
+| `t[k]` on a tuple, `a, b = t` | `k` an integer literal (negative counts from the end); unpacking binds new names only | `t[0]`, `const [a, b] = t` | ✅ |
 | `xs[a:b]`, `xs[a:]`, `xs[:b]` | Python's clamping slice (no step) | `slice` under `safe-slice` | ✅ |
 | bitwise `& \| ^ ~ << >>` | — | `&`, `\|`, `<<`, `>>` | 🚧 later |
 
@@ -93,8 +93,8 @@ A differential harness backs this up. It runs the original Python against the co
 | `break`, `continue` | same | ✅ |
 | recursion with `#@ decreases` | same | ✅ |
 | list comprehensions (one `for`, optional `if`), `all`/`any`, `len`, `min`/`max` of a list | `.map`, `.filter`, `.every`, `.some` | ✅ (`sum`: later) |
-| `match` on an enum, a `Literal` type or a union of dataclasses: value patterns (`Color.RED`, `"a"`), class patterns whose sub-patterns are capture names or `_` (`Circle(r=r)`, `Rect(w, _)`), `\|`, and `case _` | `switch` on a discriminant | ✅ (differential: pending) |
-| `xs.pop()` as `x = xs.pop()` or a statement; Python's `IndexError` on `[]` must be proven impossible | `xs.pop()!` | ✅ (differential: pending) |
+| `match` on an enum, a `Literal` type or a union of dataclasses: value patterns (`Color.RED`, `"a"`), class patterns whose sub-patterns are capture names or `_` (`Circle(r=r)`, `Rect(w, _)`), `\|`, and `case _` | `switch` on a discriminant | ✅ |
+| `xs.pop()` as `x = xs.pop()` or a statement; Python's `IndexError` on `[]` must be proven impossible | `xs.pop()!` | ✅ |
 | imports across modules, `#@ extern` | cross-file calls, `//@ extern` | 🚧 M5 |
 | `try`/`except`, `with`, `global`/`nonlocal`, nested functions, classes with methods, generators, `async`, `lambda` outside builtins, default/keyword/`*args` parameters | — | ❌ |
 
