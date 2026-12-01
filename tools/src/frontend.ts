@@ -44,6 +44,7 @@
  *   lambda params with a declared type  `type`        `tsType`
  *   lambda declared return              `returnTy`    `returnTsType`
  *   record `assertedTsType`             `assertedType`
+ *   `ghostLet` (optional)               `type`        `tsType` (the Ty wins; a tuple needs it)
  *
  * The type text stays a required string (display, `lsc info`); write it in
  * the `//@ ` type syntax (`int`, `int[]`, `Map<K, V>`, …) so it agrees with
@@ -181,6 +182,12 @@ function checkTypes(m: RawModule, source: string): void {
         else if (n.type !== undefined) throw new Error(`${source}: ${at}: let ${String(n.name)} has a type but tsType null (null means infer from the initializer)`);
         break;
       case "havoc": case "emptyCollection": need(n.type, `${at}: ${n.kind}.type`); break;
+      case "ghostLet":  // optional here (spec text may say it), but well-formed when given
+        if (n.type !== undefined) {
+          if (n.tsType === null) throw new Error(`${source}: ${at}: ghostLet ${String(n.name)} has a type but tsType null`);
+          need(n.type, `${at}: ghostLet ${String(n.name)}.type`);
+        }
+        break;
       case "record": if (n.assertedTsType !== undefined) need(n.assertedType, `${at}: record.assertedType`); break;
       case "lambda":
         if (n.returnTsType !== undefined) need(n.returnTy, `${at}: lambda.returnTy`);

@@ -296,3 +296,53 @@ test("an envelope declaring structural equality suppresses the TS reference-equa
     assert.doesNotMatch(eq.stderr, /reference equality/);
   });
 });
+
+test("a homogeneous structured tuple Ty stays a tuple: lets, assignments, arguments, fields, ghost lets", () => {
+  // TS extraction folds `[number, number]` to an array; a frontend may emit
+  // `{ kind: "tuple" }` for it, and the expected type keeps `[a, b]` a tuple.
+  const pair = { kind: "tuple", elems: [INT, INT] };
+  const V = (name: string) => ({ kind: "var", name });
+  const lit = { kind: "arrayLiteral", elems: [V("a"), V("a")] };
+  const mod = {
+    file: "pairs.py", externs: [], constants: [], classes: [],
+    typeDecls: [{ name: "Box", kind: "record", fields: [{ name: "p", tsType: "[int, int]", type: pair }] }],
+    functions: [
+      { name: "first", exported: true, typeParams: [], params: [{ name: "t", tsType: "[int, int]", type: pair }],
+        tsParams: [{ kind: "simple", binds: ["t"] }], returnType: "int", returnTy: INT, requires: [], ensures: [],
+        contract: [], decreases: null, pure: false, autohavoc: false, typeAnnotations: [], line: 1,
+        body: [{ kind: "return", line: 1, value: { kind: "index", obj: V("t"), idx: { kind: "num", value: 0 } } }] },
+      { name: "f", exported: true, typeParams: [], params: [{ name: "a", tsType: "int", type: INT }],
+        tsParams: [{ kind: "simple", binds: ["a"] }], returnType: "int", returnTy: INT, requires: [],
+        ensures: [{ kind: "binop", op: "===", left: { kind: "result" }, right: V("a") }],
+        contract: [], decreases: null, pure: false, autohavoc: false, typeAnnotations: [], line: 2,
+        body: [
+          { kind: "let", name: "t", mutable: true, tsType: "[int, int]", type: pair, init: lit, line: 3 },
+          { kind: "assign", target: "t", value: lit, line: 4 },
+          { kind: "ghostLet", name: "g", tsType: "[int, int]", type: pair, init: lit, line: 5 },
+          { kind: "let", name: "b", mutable: false, tsType: "Box", type: { kind: "user", name: "Box" },
+            init: { kind: "record", spread: null, fields: [{ name: "p", value: lit }] }, line: 6 },
+          { kind: "return", line: 7, value: { kind: "call", fn: V("first"), args: [lit] } },
+        ] },
+    ],
+  };
+  withDir(dir => {
+    writeFileSync(join(dir, "pairs.rawir.json"), JSON.stringify(envelope(mod)));
+    const r = lsc(["gen", "--backend=dafny", "pairs.rawir.json"], dir);
+    assert.equal(r.status, 0, r.stderr);
+    const got = readFileSync(join(dir, "pairs.dfy.gen"), "utf8");
+    assert.match(got, /datatype Box = Box\(p: \(int, int\)\)/);
+    assert.match(got, /var t := \(a, a\);/);
+    assert.match(got, /t := \(a, a\);/);
+    assert.match(got, /ghost var g: \(int, int\) := \(a, a\);/);
+    assert.match(got, /Box\(\(a, a\)\)/);
+    assert.match(got, /first\(\(a, a\)\)/);
+    assert.doesNotMatch(got, /\[a, a\]/);
+    // Without the structured ghost type, the text `[int, int]` would make it a sequence.
+    const bad = JSON.parse(JSON.stringify(mod));
+    bad.functions[1].body[2].type = { kind: "tuple", elems: "int" };
+    writeFileSync(join(dir, "bad.rawir.json"), JSON.stringify(envelope(bad)));
+    const b = lsc(["gen", "--backend=dafny", "bad.rawir.json"], dir);
+    assert.notEqual(b.status, 0);
+    assert.match(b.stderr, /ghostLet g\.type: elems must be an array/);
+  });
+});

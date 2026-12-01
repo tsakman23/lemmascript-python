@@ -172,6 +172,7 @@ export interface RawGhostLet {
   kind: "ghostLet";
   name: string;
   tsType: string | null;   // explicit type annotation, or null to infer
+  type?: Ty;               // HOOK(external-frontend): structured type beside tsType (wins over parsing it)
   init: RawSpec;           // spec expression (parsed later if a string)
   line: number;
 }

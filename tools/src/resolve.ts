@@ -1532,7 +1532,8 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
           ?? (bSpec?.argSlot && fn.kind === "field" ? bSpec.argSlot(fn.obj.ty, i) : null);
         let aCtx = ctx;
         if (slotTy &&
-            (slotTy.kind === "user" || slotTy.kind === "array" || slotTy.kind === "optional" || slotTy.kind === "nullish")) {
+            (slotTy.kind === "user" || slotTy.kind === "array" || slotTy.kind === "optional" || slotTy.kind === "nullish"
+              || slotTy.kind === "tuple")) {  // HOOK(external-frontend): see threadsTuple
           aCtx = { ...aCtx, returnTy: slotTy };
         }
         if (i === 0 && a.kind === "lambda" && callback)
@@ -1760,7 +1761,8 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
             const callback = callbackContext(fakeFn, initial);
             const args = rawArgs.map((a, i) => {
               const slotTy = bSpec?.argSlot ? bSpec.argSlot(priorInTy, i) : null;
-              const aCtx = slotTy && (slotTy.kind === "user" || slotTy.kind === "array" || slotTy.kind === "optional" || slotTy.kind === "nullish")
+              const aCtx = slotTy && (slotTy.kind === "user" || slotTy.kind === "array" || slotTy.kind === "optional" || slotTy.kind === "nullish"
+                || slotTy.kind === "tuple")  // HOOK(external-frontend): see threadsTuple
                 ? { ...ctx, returnTy: slotTy } : ctx;
               const resolved = i === 0 && a.kind === "lambda" && callback
                 ? resolveCallback(a, callback.actual, callback.baseArity, aCtx)
@@ -1851,7 +1853,8 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         // arrayLiteral case can thread the element type.
         const fdTy = fieldDecl?.type;
         const fdCtxTy = (fdTy?.kind === "optional" || fdTy?.kind === "nullish") ? fdTy.inner : fdTy;
-        const valueCtx = fdCtxTy && (fdCtxTy.kind === "user" || fdCtxTy.kind === "array")
+        const valueCtx = fdCtxTy && (fdCtxTy.kind === "user" || fdCtxTy.kind === "array"
+          || fdCtxTy.kind === "tuple")  // HOOK(external-frontend): see threadsTuple
           ? { ...fieldCtx, returnTy: fdCtxTy }
           : fieldCtx;
         let value = resolveExpr(f.value, valueCtx);
@@ -1905,8 +1908,14 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
     case "arrayLiteral": {
       // Expected-tuple context: type each element against its own slot type and
       // produce a tuple literal (`[1, "a"]: [number, string]`).
-      if (ctx.returnTy.kind === "tuple") {
-        const slots = ctx.returnTy.elems;
+      // HOOK(external-frontend): threadsTuple — a frontend's structured `tuple` Ty may be
+      // homogeneous (`tuple[int, int]`; TS extraction folds those to arrays), so the
+      // expected type is the only thing that keeps `[a, b]` a tuple. It is threaded
+      // from annotated lets, assignments, call arguments, record fields and ghost lets,
+      // and through one optional level (`Optional[tuple[int, int]]`).
+      const rtTuple = (ctx.returnTy.kind === "optional" || ctx.returnTy.kind === "nullish") ? ctx.returnTy.inner : ctx.returnTy;
+      if (rtTuple.kind === "tuple" && rtTuple.elems.length === e.elems.length) {
+        const slots = rtTuple.elems;
         const elems = e.elems.map((el, i) => {
           const slot = slots[i];
           const r = resolveExpr(el, slot ? { ...ctx, returnTy: slot } : ctx);
@@ -2391,7 +2400,8 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
       // type into the array literal (see the arrayLiteral case). Optionals too
       // (`const r: TExpr | null = cond ? {…} : null`) — the record case unwraps
       // one optional level when consulting returnTy.
-      const initCtx = (declTy.kind === "user" || declTy.kind === "array" || declTy.kind === "optional" || declTy.kind === "nullish")
+      const initCtx = (declTy.kind === "user" || declTy.kind === "array" || declTy.kind === "optional" || declTy.kind === "nullish"
+        || declTy.kind === "tuple")  // HOOK(external-frontend): see threadsTuple
         ? { ...ctx, returnTy: declTy } : ctx;
       let init = coerceStr(resolveExpr(s.init, initCtx), declTy, ctx.typeDecls);
       // Under noUncheckedIndexedAccess, TS gives `const e = arr[i]` type T | undefined
@@ -2479,7 +2489,8 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
       // Propagate the target's type as returnTy, mirroring the annotated-let
       // case, so record/union literals and array literals in the RHS resolve
       // to their named datatypes.
-      const valueCtx = (targetTy.kind === "user" || targetTy.kind === "array" || targetTy.kind === "optional" || targetTy.kind === "nullish")
+      const valueCtx = (targetTy.kind === "user" || targetTy.kind === "array" || targetTy.kind === "optional" || targetTy.kind === "nullish"
+        || targetTy.kind === "tuple")  // HOOK(external-frontend): see threadsTuple
         ? { ...ctx, returnTy: targetTy } : ctx;
       const value = coerceToTargetTy(resolveExpr(s.value, valueCtx), targetTy, ctx.typeDecls);
       return [{ kind: "assign", target: entry?.emittedName ?? s.target, value, ...(ownerVariants ? { ownerVariants } : {}) }, ctx.env];
@@ -2624,14 +2635,19 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
     }
 
     case "ghostLet": {
-      const specCtx = { ...ctx, inSpec: true };
+      // HOOK(external-frontend): a structured ghost type is the initializer's expected type,
+      // as for an annotated `let` (a tuple literal needs it to stay a tuple).
+      const threads = s.type && ["user", "array", "optional", "nullish", "tuple"].includes(s.type.kind);
+      const specCtx = { ...ctx, inSpec: true, ...(threads ? { returnTy: s.type! } : {}) };
       // Handle new Set<T>() / new Map<K,V>() constructors
       const collMatch = typeof s.init === "string" ? s.init.match(/^new\s+(Set|Map)<(.+)>\(\)$/) : null;
       const collTsType = collMatch ? `${collMatch[1]}<${collMatch[2]}>` : null;
       const init = collMatch && collTsType
         ? resolveExpr({ kind: "emptyCollection", collectionType: collMatch[1] as "Set" | "Map", tsType: collTsType, type: parseSpecType(collTsType), fromSpec: true }, specCtx)
         : resolveExpr(parseSpec(s.init), specCtx);
-      const ty = s.tsType ? parseSpecType(s.tsType) : init.ty;
+      // HOOK(external-frontend): a frontend may give the ghost's structured type; the `//@ ` type
+      // text cannot spell every Ty (a homogeneous tuple `[int, int]` parses as `int[]`).
+      const ty = s.type ?? (s.tsType ? parseSpecType(s.tsType) : init.ty);
       return [{ kind: "ghostLet", name: s.name, ty, init }, extend(ctx.env, s.name, ty)];
     }
 
