@@ -6,3 +6,7 @@ examples/binary_search.py
 examples/has_duplicate.py
 examples/keep_positive.py
 examples/prune_window.py
+examples/rate_limiter.py
+examples/traffic_light.py
+examples/shapes.py
+examples/find_index.py
