@@ -83,8 +83,8 @@ type Ty =
 Actions:
 
 - [x] **must adapt now (none required for M2):** our strings still parse. Remove the stale docstring in `python/lemmascript_python/pytypes.py` ("parsed by the engine's `parseTsType`").
-- [x] **port (before or at M3):** add `PyType.ty` and emit `type`/`returnTy` alongside `tsType` on params, return, `let`, lambda params, `havoc` and `emptyCollection`. Keep `tsType`: it is still a required string, and the extractor's brownfield name scan reads it. Mapping: `int` → `{"kind":"int"}`, `bool` → `{"kind":"bool"}`, `None` return → `{"kind":"void"}`, `list[T]` → `{"kind":"array","elem":T}`. For M3: `Optional[T]` → `{"kind":"optional","inner":T}` (default absent `undefined`; never emit `null`/`nullish`), and `tuple[A, B]` → `{"kind":"tuple","elems":[A,B]}`. *Verify* that homogeneous `{"kind":"tuple"}` works end to end, since TS never produces one. Otherwise accept seq-collapse for `tuple[int, int]` and document it.
-- [ ] **port (M3):** a ghost `let` has no `type` field. Either extend the hook (`RawGhostLet.type?: Ty`) or keep emitting a `parseSpecType`-valid `tsType`.
+- [x] **port (before or at M3):** add `PyType.ty` and emit `type`/`returnTy` alongside `tsType` on params, return, `let`, lambda params, `havoc` and `emptyCollection`. Keep `tsType`: it is still a required string, and the extractor's brownfield name scan reads it. Mapping: `int` → `{"kind":"int"}`, `bool` → `{"kind":"bool"}`, `None` return → `{"kind":"void"}`, `list[T]` → `{"kind":"array","elem":T}`. For M3: `Optional[T]` → `{"kind":"optional","inner":T}` (default absent `undefined`; never emit `null`/`nullish`), and `tuple[A, B]` → `{"kind":"tuple","elems":[A,B]}`. *Verify* that homogeneous `{"kind":"tuple"}` works end to end, since TS never produces one. Otherwise accept seq-collapse for `tuple[int, int]` and document it. *(M3: it did not — resolve threaded no tuple expected type into lets, assignments, arguments or fields, so `[a, b]` became a `seq`. The engine hook now threads it, and homogeneous tuples stay tuples.)*
+- [x] **port (M3):** a ghost `let` has no `type` field. Either extend the hook (`RawGhostLet.type?: Ty`) or keep emitting a `parseSpecType`-valid `tsType`. *(Done: the hook takes `RawGhostLet.type`, which wins over the text and is the initializer's expected type.)*
 - [x] **decide:** envelope `version` stays `1`, because all new fields are optional. Bump to 2 only if `type` becomes required from the Python side. Document in `frontend.ts` that `type` fields are accepted. *(Decided: version **2**. The hook requires `Ty` on every type-bearing node and rejects version 1 with a regeneration hint.)*
 
 ### 1.2 New and changed Raw IR expression semantics
@@ -92,8 +92,8 @@ Actions:
 | Change | SHA / PR | Contract detail | Python action |
 |---|---|---|---|
 | `freshClone?: true` on `var`/`call`/`index`/`field` | 5d0716b (#388) | Marks an explicit shallow clone (`[...a]`, `new Map(m)`, `new Set(s)`). The alias pass treats it as a fresh top-level object. | **must adapt now** (2.1) |
-| `null` is distinct from `undefined` | 3ddd9d9 (#391) | The spec parser now yields `var "null"` (it used to map to `undefined`). In specs, `==`/`!=` against `null`/`undefined` stays *loose*; everything else normalizes to `===`/`!==`. | port (M3): emit `var "undefined"` for `None` and `===`/`!==` for `is`/`is not` |
-| `record.assertedType` / `assertedTsType` | 8c2a339 | A tagged record literal keeps the asserted union type (`{…} as Shape`). | port (M3): set it when constructing a variant of a dataclass union |
+| `null` is distinct from `undefined` | 3ddd9d9 (#391) | The spec parser now yields `var "null"` (it used to map to `undefined`). In specs, `==`/`!=` against `null`/`undefined` stays *loose*; everything else normalizes to `===`/`!==`. | port (M3): emit `var "undefined"` for `None` and `===`/`!==` for `is`/`is not` *(done; `== None` is rejected)* |
+| `record.assertedType` / `assertedTsType` | 8c2a339 | A tagged record literal keeps the asserted union type (`{…} as Shape`). | port (M3): set it when constructing a variant of a dataclass union *(done, on every record literal)* |
 | `lambda.params: RawLambdaParam[]` (`rest`, `defaultValue`), callback binding | f75c17f, 91beaa9 (#293) | Inline callbacks bind JS argument lists: `(elem, index, array)` for `map`/`filter`/`some`/`every`/`find*`, and `(acc, elem, index, array)` for `reduce`. Our one-parameter lambdas are unchanged. | inherit; port (M2 follow-up): `enumerate` comprehensions → `xs.map((x, i) => …)`, `sum(xs)` → `reduce` |
 | `emptyCollection.fromSpec` | 3ddd9d9 | Spec-side `new Set<T>()` / `new Map<K,V>()` | port (M4) |
 | `TStmt forof.idx` | f00b5c8 (#384) | Resolve mints the counter (`_x_idx`, `_x_idx2`, … per head name, in source order). Typed IR only. | inherit; golden refresh |
@@ -187,7 +187,7 @@ Actions:
 
 - [x] **inherit:** the `Option` datatype is now declared when only local optionals use `Some`/`None` (02047ed, #365; it fixes #357). This is the "unresolved `Some`/`None`" we hit with `pop()`.
 - [x] **inherit:** `pop`/`shift` lowering is unified (482ac11, v0.6.15). The receiver is written back before the target is assigned. `pop()!` returns `arr[|arr|-1]`, so Dafny must prove the list is non-empty, which matches Python's `IndexError`. An unasserted `pop()` returns an `Option`. A *discarded* `pop()` is guarded (a no-op on an empty list).
-- [ ] **port (M2 follow-up, or M6 parity):** support Python `x = xs.pop()` by emitting the same Raw IR TS produces for `xs.pop()!` (check with `lsc extract` on a TS sample). For a bare `xs.pop()` statement, do **not** use the discard form, because Python raises on `[]`: bind it to a throwaway `let` with `nonNull` so non-emptiness must be proven. `pop(i)` and `insert` stay unsupported. This is subject to the alias pass (2.1).
+- [x] **port (M2 follow-up, or M6 parity):** support Python `x = xs.pop()` by emitting the same Raw IR TS produces for `xs.pop()!` (check with `lsc extract` on a TS sample). For a bare `xs.pop()` statement, do **not** use the discard form, because Python raises on `[]`: bind it to a throwaway `let` with `nonNull` so non-emptiness must be proven. `pop(i)` and `insert` stay unsupported. This is subject to the alias pass (2.1). *(Done in M3: both forms lower to `nonNull(pop())`, the statement into a throwaway `_popped` let; `pop()` elsewhere in an expression is rejected.)*
 
 ### 2.8 Other engine semantics we inherit
 
@@ -208,16 +208,16 @@ Actions:
 
 | Upstream feature | SHA / PR | Python counterpart | Milestone |
 |---|---|---|---|
-| `Nullish<T>` datatype for `T \| null \| undefined`; `Option` tracks its absent sentinel | 3ddd9d9, 3540adc (#391), fb86751 (#395) | `Optional[T]` should use plain `optional` with the `undefined` sentinel. Never produce `nullish`. | M3 |
-| Narrowing rewrite: `while` guards, definite assignment, checked reads, `Place` write-back on narrowed optionals and union variants | c273752, 5d0716b, 4fb1af6 (#388); b4ac1c8 (#408) | `if x is not None:`, `while node is not None:`, `x = x or default`. In-place `xs.append` on a narrowed `Optional[list]` writes back. | M3 |
-| Optional comparison with the optional on the right is mirrored | 22b3402 (#241) | `0 < opt` style comparisons (only after narrowing in Python) | M3 |
-| Discriminated-union fixes: remaining-variant narrowing, switch payloads, imperative live union matches | 187daf3 (#400), f4c2e27 (#397), 933ebcc (#405/#407), 4fb1274 (#409) | `match` on a union of frozen dataclasses, `case _:` default arm, `isinstance` chains | M3 |
-| RawSwitch contract: no fallthrough, and a `break` left in a case body is a **loop** break (TS extract eliminates switch-breaks first: b6d78b7, 06e656b, 39698e2; #414) | — | Python `break` inside `match` exits the loop, so map it directly. Never emit a "switch exit" break. | M3 |
-| Tagged record equality and asserted union type on literals | 2c7d2e5 (#319), 8c2a339 | Dataclass `==` (structural; our envelope declares `equality: "structural"`). Set `assertedType` on variant construction. | M3 |
-| Constructor-name collision handling; string-literal union names sanitized (`'` suffixes) | b76e901 (#317) | `Literal["a-b", "a_b"]` and `Enum` member names | M3 |
-| Numeric const enums: integer semantics, `TypeDeclInfo.constEnumMembers` | c648203, 7416247, ae1ea67 (#246) | `IntEnum` with literal int values. Emit `constEnumMembers` and inline member values. | M3 |
-| Optional enum fields; spread copies a present `null`/`undefined` field | d20adcb (#245), 2ef7ebe (#243) | `Optional[Color]` dataclass fields; `dataclasses.replace` | M3 |
-| String-literal members preserved in array unions | b7ae0d3 (#333) | `list[Literal[…]]` | M3 |
+| `Nullish<T>` datatype for `T \| null \| undefined`; `Option` tracks its absent sentinel | 3ddd9d9, 3540adc (#391), fb86751 (#395) | `Optional[T]` should use plain `optional` with the `undefined` sentinel. Never produce `nullish`. | M3 *(done: `optional` with the default `undefined` sentinel)* |
+| Narrowing rewrite: `while` guards, definite assignment, checked reads, `Place` write-back on narrowed optionals and union variants | c273752, 5d0716b, 4fb1af6 (#388); b4ac1c8 (#408) | `if x is not None:`, `while node is not None:`, `x = x or default`. In-place `xs.append` on a narrowed `Optional[list]` writes back. | M3 *(done for if/elif/while, `and`/`or`, conditionals, early exits, `==>`; `x = x or default` and in-place changes to a narrowed `Optional[list]` are rejected)* |
+| Optional comparison with the optional on the right is mirrored | 22b3402 (#241) | `0 < opt` style comparisons (only after narrowing in Python) | M3 *(not needed: ordering an unnarrowed optional is rejected, as Python raises)* |
+| Discriminated-union fixes: remaining-variant narrowing, switch payloads, imperative live union matches | 187daf3 (#400), f4c2e27 (#397), 933ebcc (#405/#407), 4fb1274 (#409) | `match` on a union of frozen dataclasses, `case _:` default arm, `isinstance` chains | M3 *(done)* |
+| RawSwitch contract: no fallthrough, and a `break` left in a case body is a **loop** break (TS extract eliminates switch-breaks first: b6d78b7, 06e656b, 39698e2; #414) | — | Python `break` inside `match` exits the loop, so map it directly. Never emit a "switch exit" break. | M3 *(done)* |
+| Tagged record equality and asserted union type on literals | 2c7d2e5 (#319), 8c2a339 | Dataclass `==` (structural; our envelope declares `equality: "structural"`). Set `assertedType` on variant construction. | M3 *(done)* |
+| Constructor-name collision handling; string-literal union names sanitized (`'` suffixes) | b76e901 (#317) | `Literal["a-b", "a_b"]` and `Enum` member names | M3 *(inherited; Literal values must start with an ASCII letter, and a standalone record or a function may not share a constructor's name)* |
+| Numeric const enums: integer semantics, `TypeDeclInfo.constEnumMembers` | c648203, 7416247, ae1ea67 (#246) | `IntEnum` with literal int values. Emit `constEnumMembers` and inline member values. | M3 *(not done: `IntEnum` is rejected in M3)* |
+| Optional enum fields; spread copies a present `null`/`undefined` field | d20adcb (#245), 2ef7ebe (#243) | `Optional[Color]` dataclass fields; `dataclasses.replace` | M3 *(done)* |
+| String-literal members preserved in array unions | b7ae0d3 (#333) | `list[Literal[…]]` | M3 *(done)* |
 | String indexing `s[i]` → one-element string `[s[i]]` | 09ea298, cf48174 (#320) | Python `s[i]` (1-char `str`): direct mapping | M4 |
 | `s.lastIndexOf(sub[, from])` (Dafny) | 5fa32f1 (#275) | `s.rfind(sub)`; `rindex` with a requires | M4 |
 | Explicit search positions clamp to `[0, \|s\|]` (`indexOf`/`includes`/`startsWith`/`endsWith`) | 4580632, 29650a9 (#232) | `s.find(sub, start)`, `s.startswith(p, start)`. **Python counts a negative `start` from the end; JS clamps it to 0.** Normalize negative literals in the frontend, as `index_expr` does, and require non-negative otherwise. | M4 |
@@ -235,12 +235,12 @@ Actions:
 ## 4. Bug fixes in lowering and emission that we inherit
 
 - [x] **Calls hoisted out of short-circuit `&&`/`||`/ternary** (de8698c, #247): **fixed**. Remove our documented workaround after testing (2.4).
-- [ ] **List `pop()` producing undeclared `Some`/`None`** (02047ed, #365; 482ac11): **fixed** upstream. We still reject `pop`, so enabling it is a choice (2.7).
+- [x] **List `pop()` producing undeclared `Some`/`None`** (02047ed, #365; 482ac11): **fixed** upstream. We still reject `pop`, so enabling it is a choice (2.7). *(Enabled in M3.)*
 - [ ] **`sum`/`reduce`:** nothing new beyond callback binding. `reduce` with an initial value was already supported, so `sum(xs)` → `xs.reduce((acc, x) => acc + x, 0)` is available whenever we want it.
 - [x] **Method-call lifting / narrowing substitution** (4b4e0fb, 94890ea, 34edce3, 17f9bce; #358): substitution stops at shadowing declarations and enters lambdas and loop specs. Inherit, given the 2.6 invariant.
 - [x] **For-of counter naming** (f00b5c8, #384): the second loop over the same head name is `_x_idx2`, and specs can now name it. Golden churn only.
 - [x] **Safe-slice one-argument** (8dd42e2): inherit (not exercised).
-- [ ] **Optional narrowing fixes** (1d08722, 22828aa, ebdc4d5, cb7e3b5, 04da3cd, fb86751): inherit for M3.
+- [x] **Optional narrowing fixes** (1d08722, 22828aa, ebdc4d5, cb7e3b5, 04da3cd, fb86751): inherit for M3. *(Inherited; the frontend narrows only where these rules do, and the M3 goldens exercise if/elif, `and`/`or`, conditionals, early exits, `while` and `==>`.)*
 - [x] **Lean emitter fixes** (v0.6.16: `_loopReturned`, `Int.fdiv`, match arms, freshened binders): not relevant (Python is Dafny-only).
 
 ---
@@ -267,7 +267,7 @@ Actions:
 
 ## 6. Docs and spec changes to reflect
 
-- [ ] **`SUBSET_PYTHON.md`:** *(First two bullets done; the M3 and `#@ pure` bullets remain.)*
+- [ ] **`SUBSET_PYTHON.md`:** *(First three bullets done (M3 in the M3 commit); the `#@ pure` bullet remains.)*
   - Remove the "Calls inside `and`/`or`/conditional expressions" paragraph once 2.4 is confirmed.
   - Add a sentence under Aliasing about the engine's live-alias rejection (2.1).
   - For M3, base Optional on upstream SUBSET.md's new row: `T | undefined` → `Option<T>`, strict `===` distinguishes sentinels, loose `== None`-style comparisons match either. Our `is None` should map to strict `=== undefined` on an `undefined`-sentinel Option.

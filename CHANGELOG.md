@@ -4,6 +4,17 @@ One entry per upstream sync and per milestone.
 
 ## Unreleased
 
+- **M3:** records, enums, `Literal` types, unions of frozen dataclasses with `match`, `Optional`, and tuples. See `SUBSET_PYTHON.md` for the exact subset.
+  - **Records:** frozen dataclasses, NamedTuples and total TypedDicts are record datatypes. They support positional and keyword construction, field reads, `dataclasses.replace`, and structural `==`.
+  - **Enums and `Literal`:** a plain `Enum` and `Literal["a", "b"]` are string unions of member names and values. `match` lowers to a `switch`, and `==`, `is` and `in` compare constructors.
+  - **Unions:** `Shape = Circle | Square` is a discriminated union on a synthetic class tag. `isinstance` tests the tag, and `match` supports class patterns with captures, `|` and `case _`. An arm is never a standalone type, so Dafny never sees two constructors named `Circle`.
+  - **`Optional`:** `None` is the `undefined` sentinel, and `is None` / `is not None` narrow wherever the engine narrows. A narrowing ends at any assignment or assigning loop. `== None` and truthiness of `Optional[int]` are rejected.
+  - **Tuples:** fixed-arity tuples stay tuples, also when homogeneous. Literal indexing and unpacking into new names are supported.
+  - **Lists:** a list index that may be negative now counts from the end, as in Python (`xs[i - 1]` at `i == 0` is the last element). `x = xs.pop()` and a bare `xs.pop()` must be proven to run on a non-empty list.
+  - **Must return:** a `match` returns on every path only if a case always matches and every case returns, because Python falls through silently.
+  - **Contracts API:** kinds use Python annotation syntax, and `FnContract.decls` describes the user types for the differential harness.
+  - **Examples:** `rate_limiter` (hono-rate-limiter's `admit`), `traffic_light`, `shapes` and `find_index`. The differential tests for M3 are pending.
+  - **Engine hooks:** a ghost `let` can carry a structured `type`. A tuple Ty is threaded as the expected type of lets, assignments, arguments, fields and ghost lets, which TS never needed because it folds homogeneous tuples into arrays. A `let` initialised with `None` declares its `Option` type, which regenerates two lines of `examples/forContinue`.
 - **Upstream sync:** based on LemmaScript v0.6.17 (`111dd61`), up from v0.6.5 (`ffc07fc`). Catalog of the 317 upstream commits and what each means for us: `UPSTREAM_SYNC_v0.6.17.md`.
   - **Engine hooks re-implemented** on the new engine, not rebased: the floored `floordiv`/`floormod` ops (now also counted in upstream's arithmetic sets) and the external-frontend envelope (`runFile` split around upstream's per-batch `SourceProjects`, `RawSpec` at the new spec sites).
   - **Raw IR envelope version 2.** Upstream Raw IR now carries structured `Ty` objects (PR #415), and the hook requires them: every param, return, declared `let` and typed lambda has `type`/`returnTy` next to its type text. Version 1 envelopes are rejected with a regeneration hint.
@@ -17,5 +28,6 @@ One entry per upstream sync and per milestone.
   - external-frontend Raw IR envelope and the `frontends` config key;
   - pre-parsed spec expressions;
   - `floordiv`/`floormod` ops;
-  - `equality: "structural"` envelope directive.
+  - `equality: "structural"` envelope directive;
+  - structured ghost-let types, tuple expected-type threading, typed `None` lets (M3).
 - **Upstream sync:** based on LemmaScript v0.6.5 (`ffc07fc`). This is a version bump plus `context7.json`, with no engine changes. It was previously based on v0.6.4 (`4b77a79`).
