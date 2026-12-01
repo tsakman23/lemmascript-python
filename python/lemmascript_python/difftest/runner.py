@@ -345,9 +345,15 @@ def _load_python(path: Path) -> ModuleType:
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot import {path}")
     mod = importlib.util.module_from_spec(spec)
+    # Registered first, as a normal import would: `dataclass` (with postponed
+    # annotations) and `typing.get_type_hints` look the module up by name.
+    sys.modules[name] = mod
     saved, sys.dont_write_bytecode = sys.dont_write_bytecode, True  # leave the source tree alone
     try:
         spec.loader.exec_module(mod)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
     finally:
         sys.dont_write_bytecode = saved
     return mod

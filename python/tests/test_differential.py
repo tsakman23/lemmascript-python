@@ -1569,3 +1569,34 @@ def test_m3_fixtures_end_to_end_with_frontend_decls(cache: Path) -> None:
         assert v.status == "PASSED", v.describe()
     bad = check(FIXTURES / "m3_bad.py", cache)
     assert {n for n, v in bad.items() if v.status == "ISSUE"} == set(M3_BAD)
+
+
+@needs_dafny
+def test_m3_recursive_records_with_postponed_annotations(tmp_path: Path, cache: Path) -> None:
+    # `from __future__ import annotations` makes `dataclass` look its module up
+    # in sys.modules while the class is created; recursive types need depth
+    # limits to generate.
+    src = tmp_path / "recursive.py"
+    src.write_text(
+        "from __future__ import annotations\n\n"
+        "from dataclasses import dataclass\n"
+        "from typing import Optional\n\n\n"
+        "@dataclass(frozen=True)\n"
+        "class Node:\n"
+        "    val: int\n"
+        "    rest: Optional[Node]\n\n\n"
+        "@dataclass(frozen=True)\n"
+        "class Tree:\n"
+        "    val: int\n"
+        "    kids: list[Tree]\n\n\n"
+        "def second(n: Node) -> int:\n"
+        "    if n.rest is None:\n"
+        "        return n.val\n"
+        "    return n.rest.val\n\n\n"
+        "def root(t: Tree) -> int:\n"
+        "    return t.val + len(t.kids)\n"
+    )
+    verdicts = check(src, cache)
+    assert set(verdicts) == {"second", "root"}
+    for v in verdicts.values():
+        assert v.status == "PASSED", v.describe()
