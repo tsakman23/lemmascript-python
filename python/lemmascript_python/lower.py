@@ -204,6 +204,8 @@ class FunctionLowerer:
         self.loop_vars: set[str] = set()
         self.loops: list[_Loop] = []
         self.iterating: list[str] = []
+        #: Variables a `for` loop iterates by name: the model re-reads them, so they may not be rebound.
+        self.iterated_vars: list[str] = []
         self.in_spec = False
         self.allow_result = False
         # Aliasing bookkeeping (lists only), checked once the body is lowered.
@@ -608,6 +610,9 @@ class FunctionLowerer:
         return out
 
     def check_bindable(self, name: str, s: ast.AST) -> None:
+        if name in self.iterated_vars:
+            raise _err(f"'{name}' is reassigned inside a loop over it (Python keeps iterating the "
+                       "original list); use a new variable", s)
         if name in self.loop_vars:
             raise _err(f"cannot assign the loop variable '{name}' inside its loop "
                        "(Python would not change the iteration)", s)
@@ -1046,11 +1051,13 @@ class FunctionLowerer:
             inc = {"kind": "assign", "target": i, "value": binop("+", var(i), num(1)), "line": line}
             elem = (x, sty.elem, {"kind": "index", "obj": seq, "idx": var(i)})
             self.iterating.append(args[0].id)
+            self.iterated_vars.append(args[0].id)
             self.nonneg_counters.add(i)
             try:
                 out.append(self.counted_loop(s, i, binop("<", var(i), length(seq)), auto, inc, elem, boundary))
             finally:
                 self.iterating.pop()
+                self.iterated_vars.pop()
                 self.nonneg_counters.discard(i)
             return out
         if isinstance(tgt, ast.Tuple):
@@ -1088,10 +1095,13 @@ class FunctionLowerer:
             self.bindings.setdefault(x, []).append(_Binding(False, s, loop=True))
         self.loops.append(_Loop(None))
         self.iterating.extend(live)
+        by_name = [it.id] if isinstance(it, ast.Name) else []
+        self.iterated_vars.extend(by_name)
         try:
             body = self.body(s.body, line, boundary)
         finally:
             del self.iterating[len(self.iterating) - len(live):]
+            del self.iterated_vars[len(self.iterated_vars) - len(by_name):]
             self.loops.pop()
             self.loop_vars.discard(x)
             self.pop(s.end_lineno or line)
@@ -1150,10 +1160,10 @@ class FunctionLowerer:
                     targets = [n.target]
                 elif isinstance(n, ast.AugAssign) and not self._is_list_name(n.target):
                     targets = [n.target]
-                for t in targets:
-                    if any(isinstance(x, ast.Name) and x.id == name for x in ast.walk(t)):
-                        raise _err(f"'{name}' is reassigned inside a loop over it (Python keeps iterating the "
-                                   "original list); use a new variable", n)
+                if (any(isinstance(x, ast.Name) and x.id == name for t in targets for x in ast.walk(t))
+                        or name in _pattern_names(n)):
+                    raise _err(f"'{name}' is reassigned inside a loop over it (Python keeps iterating the "
+                               "original list); use a new variable", n)
 
     def _is_list_name(self, t: ast.expr) -> bool:
         ty = self.lookup(t.id) if isinstance(t, ast.Name) else None
@@ -2244,9 +2254,17 @@ def _assigned_names(stmts: list[ast.stmt]) -> set[str]:
                 targets = [n.target]
             for t in targets:
                 out.update(x.id for x in ast.walk(t) if isinstance(x, ast.Name))
-            if isinstance(n, (ast.MatchAs, ast.MatchStar)) and n.name is not None:
-                out.add(n.name)
+            out.update(_pattern_names(n))
     return out
+
+
+def _pattern_names(n: ast.AST) -> set[str]:
+    """The name a `match` pattern node binds (`case C(x=y)`, `case [*rest]`, `case {**rest}`), if any."""
+    if isinstance(n, (ast.MatchAs, ast.MatchStar)) and n.name is not None:
+        return {n.name}
+    if isinstance(n, ast.MatchMapping) and n.rest is not None:
+        return {n.rest}
+    return set()
 
 
 def _mutated_names(stmts: list[ast.stmt]) -> set[str]:

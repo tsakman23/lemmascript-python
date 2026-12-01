@@ -160,3 +160,73 @@ def test_list_element_into_an_optional_local_is_read_checked() -> None:
 def test_out_of_range_read_into_an_optional_local_does_not_verify(src: str, tmp_path: Path) -> None:
     ok, out = check(src, tmp_path)
     assert not ok and "index out of range" in out, out
+
+
+# 2. A `match` capture is an assignment: it may not rebind the list a loop iterates (Python keeps
+# iterating the original list, the model would re-read the variable), nor keep a narrowing alive.
+UNION = ("from dataclasses import dataclass\nfrom typing import Optional\n\n\n@dataclass(frozen=True)\nclass Box:\n"
+         "    items: list[int]\n    v: Optional[int]\n\n\n@dataclass(frozen=True)\nclass Nothing:\n    pass\n\n\n"
+         "Thing = Box | Nothing\n\n\n")  # 18 lines
+
+
+@pytest.mark.parametrize("loop", ["for x in xs:", "for i, x in enumerate(xs):"])
+def test_match_capture_cannot_rebind_the_iterated_list(loop: str) -> None:
+    src = UNION + ("def f(t: Thing) -> int:\n    xs = [7]\n    n = 0\n    " + loop + "\n        n = n + 1\n"
+                   "        match t:\n            case Box(items=xs):\n                pass\n"
+                   "            case Nothing():\n                pass\n    return n\n")
+    rejects(src, "'xs' is reassigned inside a loop over it", 25)
+
+
+@pytest.mark.parametrize(("body", "message", "line"), [
+    # every other binding form inside a loop over `xs`
+    ("        xs = [1]\n", "'xs' is reassigned inside a loop over it", 22),
+    ("        xs: list[int] = [1]\n", "'xs' is reassigned inside a loop over it", 22),
+    ("        a, xs = 1, [2]\n", "'xs' is reassigned inside a loop over it", 22),
+    ("        for xs in [[1]]:\n            pass\n", "'xs' is reassigned inside a loop over it", 22),
+    ("        xs += [1]\n", "'xs' is modified inside a loop over it", 22),
+    ("        ys = [xs for xs in [[1]]]\n", "comprehension variable 'xs' shadows an existing name", 22),
+])
+def test_no_binding_form_rebinds_the_iterated_list(body: str, message: str, line: int) -> None:
+    src = UNION + "def f(t: Thing) -> int:\n    xs = [7]\n    for x in xs:\n" + body + "    return 0\n"
+    rejects(src, message, line)
+
+
+def test_iterated_list_cannot_be_bound_even_past_the_syntactic_check() -> None:
+    # Defence in depth: the binding itself is checked too, not only the loop's syntactic pre-scan.
+    from lemmascript_python import lower
+    real = lower.FunctionLowerer.not_reassigned
+    lower.FunctionLowerer.not_reassigned = lambda self, name, body: None  # type: ignore[method-assign]
+    try:
+        src = UNION + ("def f(t: Thing) -> int:\n    xs = [7]\n    for x in xs:\n        match t:\n"
+                       "            case Box(items=xs):\n                pass\n            case Nothing():\n"
+                       "                pass\n    return 0\n")
+        rejects(src, "'xs' is reassigned inside a loop over it", 23)
+    finally:
+        lower.FunctionLowerer.not_reassigned = real  # type: ignore[method-assign]
+
+
+def test_match_capture_ends_a_narrowing() -> None:
+    src = UNION + ("def f(t: Thing, o: Optional[int]) -> int:\n    if o is None:\n        return 0\n    match t:\n"
+                   "        case Box(v=o):\n            pass\n        case Nothing():\n            pass\n"
+                   "    return o + 1\n")
+    rejects(src, "Optional[int]", 27)
+
+
+def test_match_capture_in_a_loop_ends_a_narrowing_at_the_loop_head() -> None:
+    src = UNION + ("def f(t: Thing, o: Optional[int]) -> int:\n    if o is None:\n        return 0\n    n = 0\n"
+                   "    while n < 3:\n        n = n + o\n        match t:\n            case Box(v=o):\n"
+                   "                pass\n            case Nothing():\n                pass\n    return n\n")
+    rejects(src, "Optional[int]", 24)
+
+
+@needs_dafny
+def test_loop_rebind_reproducer_no_longer_verifies(tmp_path: Path) -> None:
+    src = UNION.replace("    v: Optional[int]\n", "") + (
+        "def count(t: Thing) -> int:\n    #@ requires isinstance(t, Box) and len(t.items) == 5\n"
+        "    #@ ensures result == 5\n    xs = [7]\n    n = 0\n    for i, x in enumerate(xs):\n"
+        "        #@ invariant n == i\n        #@ decreases 5 - i\n"
+        "        #@ invariant (i == 0 and len(xs) == 1) or len(xs) == 5\n        match t:\n"
+        "            case Box(items=xs):\n                n = n + 1\n            case Nothing():\n"
+        "                n = n + 1\n    return n\n")
+    ok, out = check(src, tmp_path)
+    assert not ok and "reassigned inside a loop over it" in out, out
