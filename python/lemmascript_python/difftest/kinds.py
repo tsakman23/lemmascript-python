@@ -127,6 +127,12 @@ class TypeEnv:
     def py_class(self, name: str) -> Any:
         return self.ns.get(name)
 
+    def union_of(self, name: str) -> str | None:
+        """The union whose variant ``name`` is, if any."""
+        return next((u for u, d in self.decls.items()
+                     if isinstance(d, Mapping) and d.get("kind") == "union" and name in (d.get("variants") or [])),
+                    None)
+
     def fields(self, name: str) -> list[tuple[str, str]]:
         d = self.decl(name)
         assert d is not None and d.get("kind") == "record", name

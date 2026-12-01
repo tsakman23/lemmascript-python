@@ -920,6 +920,11 @@ Shape = Union[Circle, Square]
 
 
 @dataclasses.dataclass(frozen=True)
+class Wrap:
+    v: int
+
+
+@dataclasses.dataclass(frozen=True)
 class Line:
     start: Point
     stop: Optional[Point]
@@ -932,14 +937,16 @@ DECLS: dict[str, dict[str, Any]] = {
     "Box": {"kind": "record", "style": "typeddict", "fields": [["items", "list[int]"], ["label", "Color"]]},
     "Color": {"kind": "enum", "members": ["RED", "GREEN", "BLUE"]},
     "Mode": {"kind": "literal", "values": ["fast", "slow"]},
+    "Level": {"kind": "literal", "values": ["high-prio", "low"]},
     "Circle": {"kind": "record", "style": "dataclass", "fields": [["r", "int"]]},
     "Square": {"kind": "record", "style": "dataclass", "fields": [["side", "int"]]},
     "Shape": {"kind": "union", "variants": ["Circle", "Square"]},
+    "Wrap": {"kind": "record", "style": "dataclass", "fields": [["v", "int"]]},
     "Line": {"kind": "record", "style": "dataclass",
              "fields": [["start", "Point"], ["stop", "Optional[Point]"], ["tags", "list[Color]"]]},
 }
 TYPES = kinds.TypeEnv(DECLS, globals())
-M3_KINDS = ["Point", "Pair", "Box", "Color", "Mode", "Shape", "Line", "Optional[int]", "int | None",
+M3_KINDS = ["Point", "Wrap", "Pair", "Box", "Color", "Mode", "Level", "Shape", "Line", "Optional[int]", "int | None",
             "tuple[int, bool]", "list[Point]", "Optional[Point]", "tuple[Color, list[Shape]]",
             "list[Optional[Mode]]"]
 
@@ -1155,8 +1162,10 @@ def test_m3_python_result_kind_is_strict() -> None:
 #
 # The datatypes are spelled as lsc emits them: a record is a one-constructor
 # datatype named after itself, an enum / Literal a datatype of nullary
-# constructors, a union a datatype whose constructors are the variants (each
-# variant also a record of its own), Optional the preamble's Option. A name
+# constructors, a union a datatype whose constructors are the variants (a
+# variant class is never a standalone type: `Circle(1)` is `Shape.Circle(1)`),
+# Optional the preamble's Option. A one-field record (`Wrap`) keeps its
+# constructor only because the harness turns wrapper erasure off. A name
 # Dafny reserves is escaped, as `lsc info` reports in `emittedNames`.
 
 M3_PROGRAM = """
@@ -1166,8 +1175,8 @@ datatype Pair = Pair(a: int, flag: bool)
 datatype Color = RED | GREEN | BLUE
 datatype Box = Box(items: seq<int>, label_: Color)  // `label` is reserved in Dafny
 datatype Mode = fast | slow
-datatype Circle = Circle(r: int)
-datatype Square = Square(side: int)
+datatype Level = high_prio | low  // Literal["high-prio", "low"]: lsc's identifier spelling
+datatype Wrap = Wrap(v: int)
 datatype Shape = Circle(r: int) | Square(side: int)
 datatype Line = Line(start: Point, stop: Option<Point>, tags: seq<Color>)
 
@@ -1201,7 +1210,8 @@ function GrowOk(s: Shape): Shape
 { match s case Circle(r) => Shape.Circle(r + 1) case Square(side) => Shape.Square(side + 1) }
 function GrowBad(s: Shape): Shape
 { match s case Circle(r) => Shape.Circle(r + 1) case Square(side) => Shape.Circle(side + 1) }
-function AsShape(c: Circle): Shape { Shape.Circle(c.r) }
+function UnitOk(n: int): Shape { if n > 0 then Shape.Circle(n) else Shape.Square(-n) }
+function BumpOk(w: Wrap): Wrap { Wrap(w.v + 1) }
 
 function MinMaxOk(a: int, b: int): (int, int) { if a <= b then (a, b) else (b, a) }
 function MinMaxBad(a: int, b: int): (int, int) { if a <= b then (b, a) else (a, b) }
@@ -1264,8 +1274,10 @@ def test_m3_dafny_representation(m3_model: Any) -> None:
     assert codec.to_dafny("Point", Point(1, 2)) == m.Point_Point(1, 2)
     assert codec.to_dafny("Color", Color.GREEN) == m.Color_GREEN()
     assert codec.to_dafny("Mode", "slow") == m.Mode_slow()
+    assert codec.to_dafny("Level", "high-prio") == m.Level_high__prio()
     assert codec.to_dafny("Shape", Square(4)) == m.Shape_Square(4)
-    assert codec.to_dafny("Circle", Circle(4)) == m.Circle_Circle(4)
+    assert codec.to_dafny("Circle", Circle(4)) == m.Shape_Circle(4)  # an arm is a union value
+    assert codec.to_dafny("Wrap", Wrap(4)) == m.Wrap_Wrap(4)
     assert codec.to_dafny("Optional[int]", None) == m.Option_None()
     assert codec.to_dafny("Optional[int]", 0) == m.Option_Some(0)
     assert codec.to_dafny("tuple[int, bool]", (1, False)) == (1, False)
@@ -1319,7 +1331,9 @@ M3_CASES: dict[str, tuple[Callable[..., Any], list[tuple[str, str]], str, tuple[
     "Tip": (lambda line: line.stop, [("line", "Line")], "Optional[Point]", ()),
 }
 M3_ONLY_OK: dict[str, tuple[Callable[..., Any], list[tuple[str, str]], str, tuple[str, ...]]] = {
-    "AsShape": (lambda c: c, [("c", "Circle")], "Shape", ("isinstance(result, Circle)",)),
+    "Unit": (lambda n: Circle(n) if n > 0 else Square(-n), [("n", "int")], "Shape",
+             ("isinstance(result, Circle) == (n > 0)",)),
+    "Bump": (lambda w: Wrap(w.v + 1), [("w", "Wrap")], "Wrap", ("result.v > w.v",)),
     "Total": (lambda b: sum(b["items"]), [("b", "Box")], "int", ()),
     "Xs": (lambda ps: [p.x for p in ps], [("ps", "list[Point]")], "list[int]", ("len(result) == len(ps)",)),
     "Tags": (lambda line: (line.tags[0] if line.tags else Color.RED, list(line.tags)), [("line", "Line")],
@@ -1332,8 +1346,7 @@ M3_ONLY_OK: dict[str, tuple[Callable[..., Any], list[tuple[str, str]], str, tupl
 def test_m3_faithful_dafny_model_passes(m3_model: Any, name: str) -> None:
     py, params, returns, ens = {**M3_CASES, **M3_ONLY_OK}[name]
     c = contract(name, params, returns, (), ens)
-    v = run(m3_target(c, py, m3_fn(m3_model, name + ("" if name in ("AsShape",) else "Ok"),
-                                    [k for _, k in params], returns)))
+    v = run(m3_target(c, py, m3_fn(m3_model, name + "Ok", [k for _, k in params], returns)))
     assert v.status == "PASSED", v.describe()
 
 

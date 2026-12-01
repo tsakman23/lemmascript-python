@@ -120,6 +120,10 @@ class Codec:
         d = self.env.decl(name)
         if d is None or d.get("kind") != "record":
             raise CodecError(f"no record declaration for {name!r}")
+        if union is None:
+            # A union's variant class is no standalone type: its values are the
+            # union's constructor (lsc emits no datatype named after the arm).
+            union = self.env.union_of(name)
         dt = self._datatype(self._dafny(union if union is not None else name))
         ctor = dt.ctor(self._dafny(name))
         if ctor is None and union is None and len(dt.ctors) == 1:
