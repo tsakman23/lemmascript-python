@@ -138,3 +138,25 @@ def test_pop_into_an_optional_target(tmp_path: Path) -> None:
     assert ok, out
     ok, out = check(src.replace("len(xs) > 1", "len(xs) > 0"), tmp_path)
     assert not ok, out  # the second pop may see an empty list
+
+
+# 1b. The engine reads `let o: T | undefined = xs[i]` as JavaScript's unchecked index (None when out
+# of range). Python raises IndexError, so a list element stored into an `Optional` local is read
+# into a local of the element type first, where the index is checked.
+def test_list_element_into_an_optional_local_is_read_checked() -> None:
+    b = fn("from typing import Optional\ndef f(xs: list[int]) -> bool:\n    o: Optional[int] = xs[0]\n"
+           "    return o is None\n")["body"]
+    assert b[0]["kind"] == "let" and b[0]["type"] == {"kind": "int"} and b[0]["init"]["kind"] == "index"
+    assert b[1]["kind"] == "let" and b[1]["name"] == "o" and b[1]["init"] == V(b[0]["name"])
+
+
+@needs_dafny
+@pytest.mark.parametrize("src", [
+    "from typing import Optional\n\n\ndef f() -> bool:\n    #@ ensures result\n    ys: list[int] = []\n"
+    "    o: Optional[int] = ys.pop()\n    return o is None\n",
+    "from typing import Optional\n\n\ndef f(xs: list[int]) -> bool:\n    #@ ensures result == (len(xs) <= 5)\n"
+    "    o: Optional[int] = xs[5]\n    return o is None\n",
+], ids=["pop", "index"])
+def test_out_of_range_read_into_an_optional_local_does_not_verify(src: str, tmp_path: Path) -> None:
+    ok, out = check(src, tmp_path)
+    assert not ok and "index out of range" in out, out

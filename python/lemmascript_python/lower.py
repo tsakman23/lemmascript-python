@@ -581,14 +581,31 @@ class FunctionLowerer:
     def bind(self, name: str, annotated: PyType | None, value_node: ast.expr, s: ast.stmt) -> list[Raw]:
         self.check_bindable(name, s)
         existing = self.lookup(name)
+        out: list[Raw] = []
         popped = self.pop_parts(value_node, s)
+        shrink: Raw | None = None
         if popped is not None:
             # `x = xs.pop()`: bind the last element, then shrink the list. (`x` cannot be `xs`
             # itself: a list never has the type of its own elements.)
             value, ty, shrink = popped
-            return [self.bind_value(name, annotated, value, ty, False, value_node, s), shrink]
-        value, ty = self.expr(value_node, annotated or existing)
-        return [self.bind_value(name, annotated, value, ty, _is_fresh(value_node), value_node, s)]
+            fresh = False
+        else:
+            value, ty = self.expr(value_node, annotated or existing)
+            fresh = _is_fresh(value_node)
+        target = annotated or existing
+        if target is not None and target.kind == "optional" and value["kind"] == "index" and ty.kind != "optional":
+            # The engine reads `let o: T | undefined = xs[i]` as JavaScript's unchecked index (absent
+            # when out of range); Python raises IndexError. Read the element into a local of its own
+            # type first, where the index is checked, then store it into the optional.
+            ty = ty.widen()
+            tmp = self.fresh("_item")
+            self.frames[-1].declared[tmp] = ty
+            out.append({"kind": "let", "name": tmp, "mutable": False, **ty.typed(), "init": value, "line": s.lineno})
+            value = var(tmp)
+        out.append(self.bind_value(name, annotated, value, ty, fresh, value_node, s))
+        if shrink is not None:
+            out.append(shrink)
+        return out
 
     def check_bindable(self, name: str, s: ast.AST) -> None:
         if name in self.loop_vars:
