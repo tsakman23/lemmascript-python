@@ -869,7 +869,10 @@ function emitStmt(s: Stmt, indent: number): string {
         return `${pad}var ${escapeName(s.name)}: ${tyToDafny(resolveTy(s.type))} := map[${entries.join(", ")}];`;
       }
       if (s.value.kind === "havoc" || s.value.kind === "emptyMap" || s.value.kind === "emptySet" ||
-          (s.value.kind === "arrayLiteral" && s.value.elems.length === 0))
+          (s.value.kind === "arrayLiteral" && s.value.elems.length === 0) ||
+          // HOOK(external-frontend): a bare `None` fixes no payload type either (`var best := None;`
+          // leaves `best.value.key` undeterminable to Dafny), so it gets the declared type too.
+          (s.value.kind === "var" && s.value.name === "undefined" && s.type.kind === "optional"))
         return `${pad}var ${escapeName(s.name)}: ${tyToDafny(s.type)} := ${emitExpr(s.value)};`;
       return `${pad}var ${escapeName(s.name)} := ${emitExpr(s.value)};`;
     case "assign":

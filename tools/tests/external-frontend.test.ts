@@ -346,3 +346,23 @@ test("a homogeneous structured tuple Ty stays a tuple: lets, assignments, argume
     assert.match(b.stderr, /ghostLet g\.type: elems must be an array/);
   });
 });
+
+test("a let initialised with None is declared with its Option type", () => {
+  // Without it Dafny cannot type `best.value.key` before `best` is next assigned.
+  withDir(dir => {
+    writeFileSync(join(dir, "best.ts"), [
+      "interface Item { key: number }",
+      "export function latest(items: Item[]): Item | undefined {",
+      "  let best: Item | undefined = undefined;",
+      "  for (const it of items) {",
+      "    if (best === undefined || it.key > best.key) { best = it; }",
+      "  }",
+      "  return best;",
+      "}",
+      "",
+    ].join("\n"));
+    const r = lsc(["gen", "--backend=dafny", "best.ts"], dir);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(readFileSync(join(dir, "best.dfy.gen"), "utf8"), /var best: Option<Item> := None;/);
+  });
+});
