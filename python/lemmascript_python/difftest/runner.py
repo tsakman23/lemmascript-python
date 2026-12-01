@@ -9,9 +9,16 @@ For each input the checks are, in order:
    ``forall`` / ``exists`` have no executable Dafny reading to compile;
 2. if the precondition holds: the original Python function must not raise
    (any ``BaseException``, ``SystemExit`` included, is a finding) or mutate its
-   arguments (it is called on deep copies, compared afterwards),
-   the compiled model must return the same value (and kind, recursively for
-   lists), and every ``ensures`` must hold on the *Python* result.
+   arguments (it is called on deep copies, compared afterwards, lists inside
+   frozen records included), the compiled model must return the same value
+   of the same kind (``kinds.same``: recursively through lists, tuples,
+   optionals and records; an enum member only equals itself, ``None`` only
+   ``None``, a ``bool`` never an ``int``), and every ``ensures`` must hold on
+   the *Python* result.
+
+Inputs are real Python values (records are the module's own classes, see
+``strategies``); a ``values.Codec`` carries them to the translated Dafny
+datatypes and the model's result back.
 
 Contracts are evaluated with ``specs_eval`` from their source text, which
 enumerates bounded quantifiers; a quantifier with no bound makes the function

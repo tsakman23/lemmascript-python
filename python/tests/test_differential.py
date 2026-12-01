@@ -1600,3 +1600,32 @@ def test_m3_recursive_records_with_postponed_annotations(tmp_path: Path, cache: 
     assert set(verdicts) == {"second", "root"}
     for v in verdicts.values():
         assert v.status == "PASSED", v.describe()
+
+
+@needs_dafny
+@pytest.mark.xfail(not frontend_reports_decls(), reason=NEEDS_DECLS, strict=False)
+def test_m3_model_without_the_datatype_is_not_checked(tmp_path: Path, cache: Path) -> None:
+    # A model whose datatypes do not match the declarations cannot be compared:
+    # NOT CHECKED with the reason, never a pass.
+    src = tmp_path / "renamed.py"
+    src.write_text(
+        "from dataclasses import dataclass\n\n\n"
+        "@dataclass(frozen=True)\n"
+        "class Point:\n"
+        "    x: int\n"
+        "    y: int\n\n\n"
+        "def swap(p: Point) -> Point:\n"
+        "    return Point(p.y, p.x)\n\n\n"
+        "def plain(n: int) -> int:\n"
+        "    return n\n"
+    )
+    (tmp_path / "renamed.dfy").write_text(
+        "datatype Option<T> = None | Some(value: T)\n\n"
+        "datatype Pt = Pt(x: int, y: int)\n\n"
+        "function swap(p: Pt): Pt\n{\n  Pt(p.y, p.x)\n}\n\n"
+        "function plain(n: int): int\n{\n  n\n}\n"
+    )
+    verdicts = check(src, cache)
+    v = verdicts["swap"]
+    assert v.status == "NOT CHECKED" and "no datatype 'Point'" in v.detail, v.describe()
+    assert verdicts["plain"].status == "PASSED", verdicts["plain"].describe()
