@@ -38,7 +38,7 @@ def rejects(src: str, message: str, line: int | None = None) -> None:
     ("def f(x: int) -> int:\n    def g() -> int:\n        return 1\n    return x\n", "nested functions are not supported", 2),
     ("def f(x: int) -> int:\n    global y\n    return x\n", "'global' is not supported", 2),
     ("def f(x: int) -> int:\n    print(x)\n    return x\n", "expression statements are not supported", 2),
-    ("class C:\n    pass\n", "classes are not supported yet", 1),
+    ("class C:\n    pass\n", "class 'C' must be a '@dataclass(frozen=True)', NamedTuple, TypedDict or Enum", 1),
     ("x = 1\n", "top-level statement is not supported", 1),
     ("import os\n", "import of 'os' is not supported", 1),
     ("@staticmethod\ndef f(x: int) -> int:\n    return x\n", "decorators are not supported", 1),

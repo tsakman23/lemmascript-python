@@ -18,8 +18,10 @@ from lemmascript_python.annotations import (
     collect,
 )
 from lemmascript_python.errors import UnsupportedError
+from lemmascript_python.decls import collect as collect_types
+from lemmascript_python.decls import type_decls
 from lemmascript_python.lower import FunctionLowerer, Signature, always_exits, binding_counts
-from lemmascript_python.pytypes import from_annotation
+from lemmascript_python.pytypes import TypeTable, from_annotation
 from lemmascript_python.reserved import reserved_reason
 
 RAW_IR_FORMAT = "lemmascript-raw-ir"
@@ -27,11 +29,19 @@ RAW_IR_FORMAT = "lemmascript-raw-ir"
 RAW_IR_VERSION = 2
 
 #: Modules whose imports carry no runtime behaviour the model must know about.
-ALLOWED_IMPORTS = frozenset({"__future__", "typing", "typing_extensions"})
+ALLOWED_IMPORTS = frozenset({"__future__", "typing", "typing_extensions", "dataclasses", "enum"})
 FUTURE_NAMES = frozenset({"annotations"})
 #: Names usable only in annotations; none of them is callable in the subset.
 TYPING_NAMES = frozenset({"Final", "List", "Optional", "Union", "Literal", "NamedTuple", "TypedDict",
                           "TypeAlias", "Dict", "Set", "Tuple", "FrozenSet", "Sequence", "Mapping"})
+#: What `from <module> import ...` may bind, per module.
+IMPORTABLE = {
+    "__future__": FUTURE_NAMES,
+    "typing": TYPING_NAMES,
+    "typing_extensions": TYPING_NAMES,
+    "dataclasses": frozenset({"dataclass", "replace"}),  # the frozen-dataclass decorator, dataclasses.replace
+    "enum": frozenset({"Enum", "auto"}),
+}
 
 #: File-overridable lsc options (tools/src/config.ts), with their allowed values.
 FILE_OPTIONS: dict[str, tuple[str, ...]] = {
@@ -65,6 +75,9 @@ class _Module:
         self.filename = filename
         self.tree = ast.parse(source, filename)
         self.annotations = collect(source)
+        self.types = TypeTable()
+        #: Names bound by imports (verified code may call `replace`; nothing may rebind them).
+        self.imported: set[str] = set()
         for a in self.annotations:
             if a.keyword not in KNOWN_KEYWORDS:
                 raise UnsupportedError(f"unknown annotation '#@ {a.keyword}'", a.line, a.col)
@@ -142,10 +155,10 @@ class _Module:
         for a in args.args:
             if a.annotation is None:
                 raise UnsupportedError(f"parameter '{a.arg}' needs a type annotation", a.lineno, a.col_offset)
-            params.append((a.arg, from_annotation(a.annotation)))
+            params.append((a.arg, from_annotation(a.annotation, self.types, self.identifiers())))
         if fn.returns is None:
             raise _err(f"'{fn.name}' needs a return type annotation", fn)
-        return Signature(fn.name, params, from_annotation(fn.returns))
+        return Signature(fn.name, params, from_annotation(fn.returns, self.types, self.identifiers()))
 
     def check_import(self, s: ast.Import | ast.ImportFrom, after_def: bool) -> None:
         """Imports exist only for annotations, and must not bind a name verified code could call."""
@@ -157,6 +170,7 @@ class _Module:
             for alias in s.names:
                 if alias.name not in ALLOWED_IMPORTS:
                     raise _err(f"import of '{alias.name}' is not supported", s)
+                self.imported.add(alias.name)
             return
         module = s.module or ""
         if s.level or module not in ALLOWED_IMPORTS:
@@ -164,10 +178,12 @@ class _Module:
         for alias in s.names:
             if alias.name == "*":
                 raise _err(f"'from {module} import *' is not supported", s)
-            allowed = FUTURE_NAMES if module == "__future__" else TYPING_NAMES
+            allowed = IMPORTABLE[module]
             if alias.name not in allowed:
-                raise _err(f"'{alias.name}' cannot be imported (only annotation names: "
+                what = "annotation names" if module in ("__future__", "typing", "typing_extensions") else "names"
+                raise _err(f"'{alias.name}' cannot be imported (only {what}: "
                            f"{', '.join(sorted(allowed))})", s)
+            self.imported.add(alias.name)
 
     def check_main_guard(self, guard: ast.If, functions: set[str]) -> None:
         """The `__main__` block runs only as a script, but it shares the module namespace:
@@ -206,8 +222,13 @@ class _Module:
         self.check_names()
         defs: list[ast.FunctionDef] = []
         guards: list[ast.If] = []
+        self.types, type_stmts = collect_types(self.tree.body, self.identifiers())
+        first_def = next((s.lineno for s in self.tree.body if isinstance(s, ast.FunctionDef)), None)
+        for s in type_stmts:
+            if first_def is not None and s.lineno > first_def:
+                raise _err("classes and type aliases must come before the first function", s)
         for s in self.tree.body:
-            if _is_docstring(s):
+            if _is_docstring(s) or s in type_stmts:
                 continue
             if _is_main_guard(s):
                 assert isinstance(s, ast.If)
@@ -225,14 +246,20 @@ class _Module:
                     raise _err("generic functions are not supported", s)
                 if any(d.name == s.name for d in defs):
                     raise _err(f"'{s.name}' is defined twice", s)
+                if self.types.get(s.name) is not None or s.name in self.imported:
+                    raise _err(f"'{s.name}' is already a {'type' if self.types.get(s.name) else 'imported name'}",
+                               s)
                 defs.append(s)
                 continue
-            if isinstance(s, ast.ClassDef):
-                raise _err("classes are not supported yet", s)
             raise _err("top-level statement is not supported (only functions, imports and docstrings)", s)
 
+        for t in list(self.types.types.values()):
+            if t.name in self.imported:
+                raise _err(f"'{t.name}' is already an imported name", self.tree)
+        self.check_constructor_names(defs)
+        module_names = {d.name for d in defs} | set(self.types.types) | self.imported
         for g in guards:
-            self.check_main_guard(g, {d.name for d in defs})
+            self.check_main_guard(g, module_names)
         heads = {fn.name: self.head_annotations(fn) for fn in defs}
         self.check_head_misplacements(defs)
         sigs = {fn.name: self.signature(fn) for fn in defs}
@@ -258,9 +285,27 @@ class _Module:
             "source": self.filename,
             "identifiers": sorted(self.identifiers()),
             "directives": directives,
-            "module": {"file": self.filename, "typeDecls": [], "externs": [], "constants": [],
+            "module": {"file": self.filename, "typeDecls": type_decls(self.types), "externs": [], "constants": [],
                        "functions": functions, "classes": []},
         }
+
+    def check_constructor_names(self, defs: list[ast.FunctionDef]) -> None:
+        """Enum members, Literal values and union arms become Dafny constructors. The engine qualifies
+        them where they could clash (`Color.RED`), but not a standalone record's constructor or a
+        function call, so neither may share a constructor's name."""
+        owner: dict[str, str] = {}
+        for t in self.types.types.values():
+            names = t.members if t.kind in ("enum", "literal") else t.variants if t.kind == "union" else []
+            for n in names:
+                owner.setdefault(n, t.name)
+        for t in self.types.types.values():
+            if t.kind == "record" and t.union is None and t.name in owner:
+                raise UnsupportedError(f"record '{t.name}' has the name of a constructor of '{owner[t.name]}'; "
+                                       "rename one of them", t.line)
+        for d in defs:
+            if d.name in owner:
+                raise _err(f"function '{d.name}' has the name of a constructor of '{owner[d.name]}'; "
+                           "rename one of them", d)
 
     def extent_end(self, fn: ast.FunctionDef) -> int:
         """A function's extent runs to the next top-level statement, so a comment
@@ -307,9 +352,14 @@ class _Module:
                  sigs: dict[str, Signature], verify_mode: bool) -> dict[str, Any]:
         if any(p == "result" for p, _ in sig.params):
             raise _err("a parameter named 'result' clashes with the return value in '#@ ensures'; rename it", fn)
+        local_names = _bound_names(fn) | {p for p, _ in sig.params}
+        for name in sorted(local_names):
+            if self.types.get(name) is not None or name in self.imported:
+                raise _err(f"'{name}' names a module-level {'type' if self.types.get(name) else 'import'}; "
+                           "a local of that name would hide it", fn)
         low = FunctionLowerer(sig, sigs, verify_mode, binding_counts(fn), self.annotations, self.identifiers(),
-                              local_names=_bound_names(fn) | {p for p, _ in sig.params},
-                              source_lines=self.source.splitlines())
+                              local_names=local_names, source_lines=self.source.splitlines(), types=self.types,
+                              imported=self.imported)
         requires, ensures, contract = [], [], []
         decreases = None
         pure = False
@@ -338,10 +388,12 @@ class _Module:
                     raise UnsupportedError(f"'#@ type {parts[0]}': no parameter or local named '{parts[0]}'",
                                            a.line, a.col)
                 type_annotations.append({"name": parts[0], "type": parts[1]})
+                if parts[1] == "nat":
+                    low.nat_names.add(parts[0])  # never negative: an index over it reads directly
         body_stmts = [s for s in fn.body if not _is_docstring(s)] if fn.body else []
         body = low.body(body_stmts, fn.lineno, self.extent_end(fn) + 1)
         low.check_aliasing()
-        if sig.returns.kind != "none" and not always_exits(body_stmts):
+        if sig.returns.kind != "none" and not always_exits(body_stmts, low.exhaustive_matches):
             raise _err(f"'{fn.name}' may reach the end without returning (Python would return None)", fn)
         return {
             "name": fn.name,
@@ -370,6 +422,8 @@ class _Module:
             elif isinstance(node, ast.arg):
                 names.add(node.arg)
             elif isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                names.add(node.name)
+            elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name is not None:
                 names.add(node.name)
         for a in self.annotations:
             names.update(w for w in a.text.replace("(", " ").replace(")", " ").split() if w.isidentifier())
@@ -400,4 +454,6 @@ def _bound_names(fn: ast.FunctionDef) -> set[str]:
             targets = [n.target]
         for t in targets:
             out.update(x.id for x in ast.walk(t) if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store))
+        if isinstance(n, (ast.MatchAs, ast.MatchStar)) and n.name is not None:
+            out.add(n.name)  # a `match` capture binds a function local, like an assignment
     return out

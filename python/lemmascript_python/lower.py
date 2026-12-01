@@ -19,14 +19,29 @@ from __future__ import annotations
 
 import ast
 import builtins
+import copy
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
 from lemmascript_python import specs
 from lemmascript_python.annotations import LOOP_KEYWORDS, STATEMENT_KEYWORDS, Annotation
 from lemmascript_python.errors import UnsupportedError
-from lemmascript_python.pytypes import ANY, BOOL, INT, NONE, PyType, from_annotation, from_type_text, list_of
+from lemmascript_python.pytypes import (
+    ANY,
+    BOOL,
+    INT,
+    NONE,
+    PyType,
+    TypeTable,
+    UserType,
+    from_annotation,
+    from_type_text,
+    list_of,
+    tuple_of,
+)
 
 Raw = dict[str, Any]
 Typed = tuple[Raw, PyType]
@@ -35,7 +50,13 @@ MAX_EXACT_NUM = 2 ** 53
 
 #: List methods that change the list in place, and what the model does instead.
 MUTATING_METHODS = {"append": "push", "extend": None}
-UNSUPPORTED_LIST_METHODS = {"pop", "insert", "remove", "sort", "reverse", "clear", "index", "count", "copy"}
+UNSUPPORTED_LIST_METHODS = {"insert", "remove", "sort", "reverse", "clear", "index", "count", "copy"}
+#: Every list method that changes its receiver (`binding_counts`: the variable is a mutable `let`).
+CHANGES_RECEIVER = frozenset({"append", "extend", "pop", "insert", "remove", "sort", "reverse", "clear"})
+
+#: A path a narrowing applies to: a variable, or a field chain on one (`p.f.g` → ("p", "f", "g")).
+Path = tuple[str, ...]
+Fact = tuple[Path, PyType]
 
 
 def _err(msg: str, node: ast.AST) -> UnsupportedError:
@@ -83,6 +104,24 @@ def conj(parts: list[Raw]) -> Raw:
     return out
 
 
+def string(value: str) -> Raw:
+    return {"kind": "str", "value": value}
+
+
+#: Python's `None` (an absent `Optional`): the engine's `undefined` sentinel, which the
+#: `optional` Ty this frontend emits (no `absent` key) defaults to.
+NONE_RAW: Raw = {"kind": "var", "name": "undefined"}
+
+
+def has_call(raw: Any) -> bool:
+    """A Raw IR expression contains a call (which the engine may lift, and which would run twice if duplicated)."""
+    if isinstance(raw, dict):
+        return raw.get("kind") == "call" or any(has_call(v) for v in raw.values())
+    if isinstance(raw, list):
+        return any(has_call(v) for v in raw)
+    return False
+
+
 @dataclass
 class Signature:
     name: str
@@ -105,6 +144,9 @@ class _Frame:
     ghosts: set[str] = field(default_factory=set)
     #: Binders (comprehension, quantifier) whose Raw IR name differs from the Python one.
     renames: dict[str, str] = field(default_factory=dict)
+    #: Narrowings in force in this block: `x` after `x is not None` has the payload type, a union
+    #: value after `isinstance(u, C)` / `case C(...)` is the arm `C` (a "variant" type).
+    narrow: dict[Path, PyType] = field(default_factory=dict)
 
 
 @dataclass
@@ -133,8 +175,19 @@ class FunctionLowerer:
     def __init__(self, sig: Signature, functions: dict[str, Signature], verify_mode: bool,
                  binding_counts: Counter[str], annotations: list[Annotation] | None = None,
                  taken_names: set[str] | None = None, local_names: set[str] | None = None,
-                 source_lines: list[str] | None = None) -> None:
+                 source_lines: list[str] | None = None, types: TypeTable | None = None,
+                 imported: set[str] | None = None) -> None:
         self.sig = sig
+        self.types = types if types is not None else TypeTable()
+        self.imported = imported or set()
+        #: id(ast.Match) → whether some case always matches (`always_exits` needs it).
+        self.exhaustive_matches: dict[int, bool] = {}
+        #: Variables known to be non-negative (`nat`, loop counters from a non-negative start):
+        #: a list index over them needs no from-the-end reading.
+        self.nat_names: set[str] = set()
+        self.nonneg_counters: set[str] = set()
+        #: The one `xs.pop()` call allowed right now (the right side of `x = xs.pop()`, or a statement).
+        self.pop_node: ast.AST | None = None
         self.functions = functions
         self.verify_mode = verify_mode
         self.binding_counts = binding_counts
@@ -232,6 +285,112 @@ class FunctionLowerer:
         self.loop_vars.discard(name)
         self.loop_expired[name] = line
 
+    # ── narrowing ────────────────────────────────────────────
+
+    def narrowing(self, path: Path) -> PyType | None:
+        for f in reversed(self.frames):
+            if path in f.narrow:
+                return f.narrow[path]
+        return None
+
+    def drop_narrowing(self, name: str) -> None:
+        """``name`` changes: no narrowing of it (or of a field path on it) holds any more, in any
+        enclosing block either (after the change, the value there may be anything)."""
+        for f in self.frames:
+            for p in [p for p in f.narrow if p[0] == name]:
+                del f.narrow[p]
+
+    @contextmanager
+    def assuming(self, facts: list[Fact]) -> Iterator[None]:
+        """Lower a sub-expression where ``facts`` hold (the right of `and`, a conditional's branch)."""
+        self.frames.append(_Frame(narrow=dict(facts)))
+        try:
+            yield
+        finally:
+            self.frames.pop()
+
+    def path_of(self, node: ast.expr) -> Path | None:
+        """``node`` as an access path on a variable (``x``, ``p.f``, ``d["k"]`` of a TypedDict), or None."""
+        if isinstance(node, ast.Name):
+            if self.lookup(node.id) is not None:
+                return (node.id,)
+            return ("result",) if node.id == "result" and self.in_spec and self.allow_result else None
+        if isinstance(node, ast.Attribute):
+            base = self.path_of(node.value)
+            return base + (node.attr,) if base is not None else None
+        if (isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant)
+                and isinstance(node.slice.value, str)):
+            base = self.path_of(node.value)
+            return base + (node.slice.value,) if base is not None else None
+        return None
+
+    def path_type(self, node: ast.expr) -> PyType | None:
+        """The current (narrowed) type of an access path, without lowering it."""
+        p = self.path_of(node)
+        if p is None:
+            return None
+        nt = self.narrowing(p)
+        if nt is not None:
+            return nt
+        if isinstance(node, ast.Name):
+            return self.lookup(node.id) if p != ("result",) or self.lookup("result") else self.sig.returns
+        assert isinstance(node, (ast.Attribute, ast.Subscript))
+        bt = self.path_type(node.value)
+        decl = self.record_decl(bt) if bt is not None else None
+        return decl.field_type(p[-1]) if decl is not None else None
+
+    def record_decl(self, ty: PyType) -> UserType | None:
+        """The record declaration whose fields a value of ``ty`` has (a record, or a narrowed union arm)."""
+        if ty.kind in ("record", "variant"):
+            return self.types.get(ty.name)
+        return None
+
+    def facts(self, node: ast.expr, positive: bool) -> list[Fact]:
+        """Narrowings that hold where ``node`` is true (``positive``) or false: ``x is not None``,
+        ``isinstance(u, C)``, truthiness of an always-truthy optional, through ``and``/``or``/``not``."""
+        if isinstance(node, ast.BoolOp):
+            if isinstance(node.op, ast.And) == positive:
+                return [f for v in node.values for f in self.facts(v, positive)]
+            return []
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            return self.facts(node.operand, not positive)
+        if (isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], (ast.Is, ast.IsNot))):
+            a, b = node.left, node.comparators[0]
+            subject = a if _is_none(b) else b if _is_none(a) else None
+            present = isinstance(node.ops[0], ast.IsNot) == positive
+            if subject is not None and present:
+                return self.present_fact(subject)
+            return []
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "isinstance"
+                and self.lookup("isinstance") is None and len(node.args) == 2 and not node.keywords
+                and isinstance(node.args[1], ast.Name)):
+            p = self.path_of(node.args[0])
+            ut = self.path_type(node.args[0])
+            if p is None or ut is None or ut.widen().kind != "union":
+                return []
+            u = self.types.get(ut.widen().name)
+            assert u is not None
+            cls = node.args[1].id
+            if positive:
+                return [(p, PyType("variant", name=cls, union=u.name))] if cls in u.variants else []
+            rest = [v for v in u.variants if v != cls]
+            if ut.kind == "variant":
+                rest = [v for v in rest if v == ut.name]
+            return [(p, PyType("variant", name=rest[0], union=u.name))] if len(rest) == 1 else []
+        if positive:
+            t = self.path_type(node)
+            if t is not None and t.kind == "optional" and t.elem is not None and self.types.always_truthy(t.elem):
+                return self.present_fact(node)
+        return []
+
+    def present_fact(self, node: ast.expr) -> list[Fact]:
+        p = self.path_of(node)
+        t = self.path_type(node)
+        if p is None or t is None or t.kind != "optional":
+            return []
+        assert t.elem is not None
+        return [(p, t.elem)]
+
     # ── annotations inside the body ──────────────────────────
 
     def claim(self, keywords: frozenset[str], lo: int, hi: int, col: int | None = None,
@@ -260,7 +419,7 @@ class FunctionLowerer:
         name = name.strip()
         if not name.isidentifier():
             raise UnsupportedError(f"invalid ghost variable name '{name}'", a.line, a.col)
-        declared_ty = from_type_text(ty_text.strip(), a.line) if colon else None
+        declared_ty = from_type_text(ty_text.strip(), a.line, self.types) if colon else None
         value, vty = self.spec_typed(init.strip(), a.line, declared_ty or self.lookup(name))
         if colon:
             assert declared_ty is not None
@@ -274,12 +433,15 @@ class FunctionLowerer:
             self.frames[-1].declared[name] = ty
             self.frames[-1].ghosts.add(name)
             self.taken.add(name)
-            return {"kind": "ghostLet", "name": name, "tsType": ty.raw, "init": value, "line": a.line}
+            # HOOK(external-frontend): a ghost `let` carries a structured `type` (the text alone would
+            # turn a homogeneous tuple into a sequence).
+            return {"kind": "ghostLet", "name": name, **ty.typed(), "init": value, "line": a.line}
         existing = self.lookup(name)
         if existing is None or not self.is_ghost(name):
             raise UnsupportedError(f"'#@ ghost {name} = ...' assigns an undeclared ghost variable; "
                                    f"declare it with '#@ ghost {name}: T = ...'", a.line, a.col)
         self.check_type(vty, existing, a, f"ghost '{name}' has type '{existing}' and is assigned")
+        self.drop_narrowing(name)
         return {"kind": "ghostAssign", "target": name, "value": value, "line": a.line}
 
     # ── statements ───────────────────────────────────────────
@@ -304,8 +466,10 @@ class FunctionLowerer:
             out.append(self.statement_annotation(a))
         return out
 
-    def nested(self, stmts: list[ast.stmt], start: int, boundary: int, line: int) -> list[Raw]:
+    def nested(self, stmts: list[ast.stmt], start: int, boundary: int, line: int,
+               facts: list[Fact] | None = None) -> list[Raw]:
         self.push()
+        self.frames[-1].narrow.update(facts or [])
         try:
             return self.body(stmts, start, boundary)
         finally:
@@ -323,6 +487,11 @@ class FunctionLowerer:
             t = s.targets[0]
             if isinstance(t, ast.Subscript):
                 return [self.set_item(t, s.value, s)]
+            if isinstance(t, ast.Attribute):
+                raise _err(f"cannot assign the field '{ast.unparse(t)}': records are immutable "
+                           "(build a new one, e.g. with dataclasses.replace)", s)
+            if isinstance(t, (ast.Tuple, ast.List)):
+                return self.unpack(t, s.value, s)
             if not isinstance(t, ast.Name):
                 raise _err("only assignment to a single name is supported yet", s)
             return [self.bind(t.id, None, s.value, s)]
@@ -331,14 +500,17 @@ class FunctionLowerer:
                 raise _err("only assignment to a single name is supported yet", s)
             if s.value is None:
                 raise _err(f"'{s.target.id}' needs an initial value", s)
-            return [self.bind(s.target.id, from_annotation(s.annotation), s.value, s)]
+            return [self.bind(s.target.id, self.annotation(s.annotation), s.value, s)]
         if isinstance(s, ast.AugAssign):
             return [self.aug_assign(s)]
         if isinstance(s, ast.If):
             cond = self.cond(s.test)
             else_ln = self.else_line(s) if s.orelse else boundary
-            then = self.nested(s.body, line, else_ln, s.end_lineno or line)
-            else_ = self.nested(s.orelse, else_ln, boundary, s.end_lineno or line)
+            then = self.nested(s.body, line, else_ln, s.end_lineno or line, self.facts(s.test, True))
+            else_ = self.nested(s.orelse, else_ln, boundary, s.end_lineno or line, self.facts(s.test, False))
+            if not s.orelse and always_exits(s.body, self.exhaustive_matches):
+                # Early exit (`if x is None: return ...`): the rest of the block runs only when the test failed.
+                self.frames[-1].narrow.update(self.facts(s.test, False))
             return [{"kind": "if", "cond": cond, "then": then, "else": else_, "line": line}]
         if isinstance(s, ast.Raise):
             return [{"kind": "throw", "line": line}]
@@ -370,7 +542,7 @@ class FunctionLowerer:
         if isinstance(s, (ast.Global, ast.Nonlocal)):
             raise _err(f"'{type(s).__name__.lower()}' is not supported", s)
         if isinstance(s, ast.Match):
-            raise _err("'match' is not supported yet", s)
+            return self.match_(s, boundary)
         if isinstance(s, (ast.Import, ast.ImportFrom)):
             raise _err("imports inside functions are not supported", s)
         if isinstance(s, ast.Delete):
@@ -391,9 +563,14 @@ class FunctionLowerer:
     def line_text(self, ln: int) -> str:
         return self.source_lines[ln - 1] if 0 < ln <= len(self.source_lines) else ""
 
+    def annotation(self, node: ast.expr) -> PyType:
+        return from_annotation(node, self.types, self.taken)
+
     def return_(self, s: ast.Return) -> Raw:
         want = self.sig.returns
         if s.value is None or (isinstance(s.value, ast.Constant) and s.value.value is None):
+            if want.kind == "optional":
+                return {"kind": "return", "value": dict(NONE_RAW), "line": s.lineno}
             if want != NONE:
                 raise _err(f"'{self.sig.name}' must return '{want}'", s)
             raise _err("functions returning None are not supported yet", s)
@@ -402,15 +579,30 @@ class FunctionLowerer:
         return {"kind": "return", "value": value, "line": s.lineno}
 
     def bind(self, name: str, annotated: PyType | None, value_node: ast.expr, s: ast.stmt) -> Raw:
+        self.check_bindable(name, s)
+        existing = self.lookup(name)
+        self.pop_node = value_node if _is_pop(value_node) else None
+        try:
+            value, ty = self.expr(value_node, annotated or existing)
+        finally:
+            self.pop_node = None
+        return self.bind_value(name, annotated, value, ty, _is_fresh(value_node), value_node, s)
+
+    def check_bindable(self, name: str, s: ast.AST) -> None:
         if name in self.loop_vars:
             raise _err(f"cannot assign the loop variable '{name}' inside its loop "
                        "(Python would not change the iteration)", s)
         if self.is_ghost(name):
             raise _err(f"ghost variable '{name}' cannot be assigned in code; use '#@ ghost {name} = ...'", s)
+
+    def bind_value(self, name: str, annotated: PyType | None, value: Raw, ty: PyType, fresh: bool,
+                   value_node: ast.AST, s: ast.stmt | ast.pattern) -> Raw:
+        """Bind ``name`` to an already lowered ``value``: a new `let`, or an `assign` to the visible binding."""
         existing = self.lookup(name)
-        value, ty = self.expr(value_node, annotated or existing)
+        ty = ty.widen()
         if ty.is_list:
-            self.bindings.setdefault(name, []).append(_Binding(_is_fresh(value_node), s))
+            self.bindings.setdefault(name, []).append(_Binding(fresh, s))
+        self.drop_narrowing(name)
         if existing is not None:
             if annotated is not None:
                 raise _err(f"'{name}' is already bound; annotate only its first assignment", s)
@@ -419,7 +611,7 @@ class FunctionLowerer:
         if annotated is not None:
             self.expect(ty, annotated, value_node, f"'{name}' is annotated '{annotated}' and is assigned")
             ty = annotated
-        if ty == ANY:
+        if ty in (ANY, NONE):
             raise _err(f"cannot infer a type for '{name}'; annotate it", s)
         prior = self.declared(name)
         self.frames[-1].names[name] = ty
@@ -432,6 +624,183 @@ class FunctionLowerer:
         self.taken.add(name)
         return {"kind": "let", "name": name, "mutable": self.binding_counts[name] > 1, **ty.typed(),
                 "init": value, "line": s.lineno}
+
+    def unpack(self, target: ast.Tuple | ast.List, value_node: ast.expr, s: ast.Assign) -> list[Raw]:
+        """``a, b = t``: Python evaluates the right side once, then binds each name. The names must be
+        new: rebinding (``a, b = b, a``) would need a simultaneous assignment the model lacks."""
+        names: list[str] = []
+        for e in target.elts:
+            if not isinstance(e, ast.Name):
+                raise _err("tuple unpacking binds plain names only (no starred, nested or subscript targets)", s)
+            names.append(e.id)
+        real = [n for n in names if n != "_" or self.lookup(n) is not None]
+        for n in real:
+            if real.count(n) > 1:
+                raise _err(f"tuple unpacking binds '{n}' twice", s)
+            self.check_bindable(n, s)
+            if self.lookup(n) is not None or self.declared(n) is not None:
+                raise _err(f"tuple unpacking must bind new names; '{n}' is already bound", s)
+        out: list[Raw] = []
+        if isinstance(value_node, ast.Tuple):
+            if len(value_node.elts) != len(names):
+                raise _err(f"unpacking {len(value_node.elts)} values into {len(names)} names", s)
+            parts = [self.expr(e) for e in value_node.elts]
+            for n, e, (raw, ty) in zip(names, value_node.elts, parts):
+                if n in real:
+                    out.append(self.bind_value(n, None, raw, ty, _is_fresh(e), e, s))
+            return out
+        raw, ty = self.expr(value_node)
+        if ty.kind == "record":
+            raise _err(f"unpacking a '{ty}' record is not supported; read its fields by name", s)
+        if ty.kind != "tuple":
+            raise _err(f"only a tuple can be unpacked, got '{ty}'", s)
+        if len(ty.elems) != len(names):
+            raise _err(f"unpacking a '{ty}' into {len(names)} names", s)
+        if raw["kind"] != "var":
+            tmp = self.fresh("_tuple")
+            self.frames[-1].declared[tmp] = ty
+            out.append({"kind": "let", "name": tmp, "mutable": False, **ty.typed(), "init": raw, "line": s.lineno})
+            raw = var(tmp)
+        for i, (n, ety) in enumerate(zip(names, ty.elems)):
+            if n in real:
+                out.append(self.bind_value(n, None, {"kind": "index", "obj": raw, "idx": num(i)}, ety, False,
+                                           value_node, s))
+        return out
+
+    # ── match ────────────────────────────────────────────────
+
+    def match_(self, s: ast.Match, boundary: int) -> list[Raw]:
+        """``match`` on an enum, a ``Literal`` type or a union of dataclasses → a Raw IR ``switch``.
+
+        Python tries the cases in order and falls through silently when none matches, exactly as a
+        switch with an empty default does. Each case is a value pattern (``Color.RED``, ``"a"``), a
+        class pattern whose sub-patterns are capture names or ``_`` (``Circle(r=r)``), an ``|`` of
+        those, or the wildcard ``_``; guards and other patterns are rejected.
+        """
+        out: list[Raw] = []
+        subj = s.subject
+        sraw, sty = self.expr(subj, share=False)
+        sty = sty.widen()
+        if sty.kind not in ("enum", "literal", "union"):
+            raise _err(f"'match' is supported on an enum, a Literal type or a union of dataclasses, got '{sty}'",
+                       subj)
+        decl = self.types.get(sty.name)
+        assert decl is not None
+        path = self.path_of(subj)
+        if path is None or len(path) != 1:
+            name = self.fresh("_subject")
+            self.frames[-1].declared[name] = sty
+            out.append({"kind": "let", "name": name, "mutable": False, **sty.typed(), "init": sraw,
+                        "line": s.lineno})
+            sraw, path = var(name), None
+        universe = decl.variants if sty.kind == "union" else decl.members
+        seen: list[str] = []
+        cases: list[Raw] = []
+        default: list[Raw] = []
+        exhaustive = False
+        for i, c in enumerate(s.cases):
+            nxt = s.cases[i + 1].pattern.lineno if i + 1 < len(s.cases) else boundary
+            if c.guard is not None:
+                raise _err("guards ('case ... if ...') are not supported", c.guard)
+            pat = c.pattern
+            if isinstance(pat, ast.MatchAs) and pat.pattern is None:
+                if pat.name is not None:
+                    raise _err(f"a capture pattern ('case {pat.name}:') is not supported; use 'case _:'", pat)
+                default = self.nested(c.body, pat.lineno, nxt, c.body[-1].end_lineno or pat.lineno)
+                exhaustive = True
+                continue
+            alts = pat.patterns if isinstance(pat, ast.MatchOr) else [pat]
+            labels: list[str] = []
+            captures: list[tuple[str, str, ast.pattern]] = []
+            for alt in alts:
+                label, caps = self.case_label(alt, sty, decl, len(alts) > 1)
+                if label in seen or label in labels:
+                    raise _err(f"case '{label}' is already handled above (Python would never reach this one)", alt)
+                labels.append(label)
+                captures.extend(caps)
+            seen.extend(labels)
+            facts: list[Fact] = []
+            if sty.kind == "union" and len(labels) == 1 and path is not None:
+                facts = [(path, PyType("variant", name=labels[0], union=decl.name))]
+            body = self.case_body(c, sraw, sty, labels, captures, facts, nxt)
+            for k, label in enumerate(labels):
+                cases.append({"label": label, "body": body if k == 0 else copy.deepcopy(body)})
+        if set(universe) <= set(seen):
+            exhaustive = True
+        if not default:
+            # No case (or an empty `case _`) for the rest: Python does nothing for them. Spelled out as
+            # empty cases, the engine's `match` stays exhaustive without a default arm.
+            cases.extend({"label": m, "body": []} for m in universe if m not in seen)
+        self.exhaustive_matches[id(s)] = exhaustive
+        out.append({"kind": "switch", "expr": sraw,
+                    "discriminant": TypeTable.DISCRIMINANT if sty.kind == "union" else "",
+                    "cases": cases, "defaultBody": default, "line": s.lineno})
+        return out
+
+    def case_label(self, pat: ast.pattern, sty: PyType, decl: UserType,
+                   in_or: bool) -> tuple[str, list[tuple[str, str, ast.pattern]]]:
+        """The switch label a case pattern selects, and its captures (name, field, node)."""
+        if sty.kind == "enum" and isinstance(pat, ast.MatchValue):
+            v = pat.value
+            if (isinstance(v, ast.Attribute) and isinstance(v.value, ast.Name) and v.value.id == decl.name
+                    and v.attr in decl.members):
+                return v.attr, []
+        if sty.kind == "literal" and isinstance(pat, ast.MatchValue):
+            v = pat.value
+            if isinstance(v, ast.Constant) and isinstance(v.value, str):
+                if v.value not in decl.members:
+                    raise _err(f"{v.value!r} is not a value of '{decl.name}'", pat)
+                return v.value, []
+        if sty.kind == "union" and isinstance(pat, ast.MatchClass) and isinstance(pat.cls, ast.Name):
+            cls = pat.cls.id
+            if cls not in decl.variants:
+                raise _err(f"'{cls}' is not an arm of '{decl.name}'", pat)
+            ct = self.types.get(cls)
+            assert ct is not None
+            fields = [f for f, _ in ct.fields]
+            if len(pat.patterns) > len(fields):
+                raise _err(f"'{cls}' has {len(fields)} field(s); the pattern gives {len(pat.patterns)}", pat)
+            subs = list(zip(fields, pat.patterns)) + list(zip(pat.kwd_attrs, pat.kwd_patterns))
+            caps: list[tuple[str, str, ast.pattern]] = []
+            for fname, sub in subs:
+                if fname not in fields:
+                    raise _err(f"'{cls}' has no field '{fname}'", sub)
+                if not (isinstance(sub, ast.MatchAs) and sub.pattern is None):
+                    raise _err("only capture names and '_' are supported inside a class pattern "
+                               f"(got '{ast.unparse(sub)}')", sub)
+                if sub.name is not None:
+                    if in_or:
+                        raise _err("captures are not supported in an '|' pattern", sub)
+                    caps.append((sub.name, fname, sub))
+            names = [n for n, _, _ in caps]
+            for n, _, node in caps:
+                if names.count(n) > 1:
+                    raise _err(f"'{n}' is captured twice", node)
+            if len(set(f for _, f in subs)) != len(subs):
+                raise _err("a field is matched twice", pat)
+            return cls, caps
+        raise _err(f"case pattern '{ast.unparse(pat)}' is not supported for a '{sty}' subject", pat)
+
+    def case_body(self, c: ast.match_case, sraw: Raw, sty: PyType, labels: list[str],
+                  captures: list[tuple[str, str, ast.pattern]], facts: list[Fact], boundary: int) -> list[Raw]:
+        self.push()
+        self.frames[-1].narrow.update(facts)
+        try:
+            pre: list[Raw] = []
+            if captures:
+                ct = self.types.get(labels[0])
+                assert ct is not None
+                for name, fname, node in captures:
+                    if sraw["kind"] == "var" and name == sraw["name"]:
+                        raise _err(f"capturing into the match subject '{name}' is not supported; "
+                                   "use a new name", node)
+                    fty = ct.field_type(fname)
+                    assert fty is not None
+                    self.check_bindable(name, node)
+                    pre.append(self.bind_value(name, None, field_(sraw, fname), fty, False, node, node))
+            return pre + self.body(c.body, c.pattern.lineno, boundary)
+        finally:
+            self.pop(c.body[-1].end_lineno or c.pattern.lineno)
 
     def aug_assign(self, s: ast.AugAssign) -> Raw:
         if isinstance(s.target, ast.Subscript):
@@ -446,6 +815,7 @@ class FunctionLowerer:
             raise _err("only assignment to a single name is supported yet", s)
         name = s.target.id
         self.no_ghost(name, s)
+        self.drop_narrowing(name)
         ty = self.lookup(name)
         if name in self.loop_vars and not (ty is not None and ty.is_list):
             raise _err(f"cannot assign the loop variable '{name}' inside its loop "
@@ -469,6 +839,9 @@ class FunctionLowerer:
         name = target.value.id
         self.no_ghost(name, s)
         ty = self.lookup(name)
+        if ty is not None and ty.kind == "record":
+            raise _err(f"cannot assign '{ast.unparse(target)}': records are immutable in the model "
+                       "(build a new one)", s)
         if ty is None or not ty.is_list:
             raise _err(f"item assignment needs a list, got '{name}'", s)
         assert ty.elem is not None
@@ -492,6 +865,19 @@ class FunctionLowerer:
                     raise _err(f"'{meth}' is not supported yet", s)
                 if meth in MUTATING_METHODS:
                     return self.list_mutation(recv.id, rty, meth, c, s)
+                if meth == "pop":
+                    # Python raises IndexError on an empty list, so the popped value is bound (and
+                    # dropped): `pop()!` makes the model require a non-empty list. The engine's
+                    # discarded `pop()` would instead do nothing on an empty list.
+                    self.pop_node = c
+                    try:
+                        value, ty = self.expr(c)
+                    finally:
+                        self.pop_node = None
+                    name = self.fresh("_popped")
+                    self.frames[-1].declared[name] = ty
+                    return {"kind": "let", "name": name, "mutable": False, **ty.typed(), "init": value,
+                            "line": s.lineno}
         raise _err("expression statements are not supported (verified code has no side effects)", s)
 
     def list_mutation(self, name: str, ty: PyType, meth: str, c: ast.Call, s: ast.stmt) -> Raw:
@@ -515,6 +901,7 @@ class FunctionLowerer:
     def mutate(self, name: str, node: ast.AST) -> None:
         if name in self.iterating:
             raise _err(f"'{name}' is modified inside a loop over it", node)
+        self.drop_narrowing(name)
         self.mutations.setdefault(name, []).append(node)
 
     # ── loops ────────────────────────────────────────────────
@@ -536,15 +923,22 @@ class FunctionLowerer:
     def while_(self, s: ast.While, boundary: int) -> Raw:
         if s.orelse:
             raise _err("'while ... else' is not supported", s)
+        self.unnarrow_assigned(s.body)
         cond = self.cond(s.test)
         invariants, decreases, done_with = self.loop_specs(s)
         self.loops.append(_Loop(None))
         try:
-            body = self.nested(s.body, s.lineno, boundary, s.end_lineno or s.lineno)
+            body = self.nested(s.body, s.lineno, boundary, s.end_lineno or s.lineno, self.facts(s.test, True))
         finally:
             self.loops.pop()
         return {"kind": "while", "cond": cond, "invariants": invariants, "decreases": decreases,
                 "doneWith": done_with, "body": body, "line": s.lineno}
+
+    def unnarrow_assigned(self, body: list[ast.stmt]) -> None:
+        """A loop body runs again after it changes a variable: a narrowing of that variable from
+        before the loop does not hold at the top of later iterations (nor after the loop)."""
+        for name in _assigned_names(body) | _mutated_names(body):
+            self.drop_narrowing(name)
 
     def not_active_loop_var(self, name: str, node: ast.AST) -> None:
         if name in self.loop_vars:
@@ -590,6 +984,7 @@ class FunctionLowerer:
     def for_(self, s: ast.For, boundary: int) -> list[Raw]:
         if s.orelse:
             raise _err("'for ... else' is not supported", s)
+        self.unnarrow_assigned(s.body)
         it, tgt, line = s.iter, s.target, s.lineno
         out: list[Raw] = []
         callee = it.func.id if isinstance(it, ast.Call) and isinstance(it.func, ast.Name) and not it.keywords else None
@@ -608,7 +1003,13 @@ class FunctionLowerer:
             out.append(self.loop_counter(i, start, line))
             auto = binop("&&", binop("<=", start, var(i)), binop("||", binop("<=", var(i), stop), binop("===", var(i), start)))
             inc = {"kind": "assign", "target": i, "value": binop("+", var(i), num(1)), "line": line}
-            out.append(self.counted_loop(s, i, binop("<", var(i), stop), auto, inc, None, boundary))
+            counted = self.nonneg(start_node)  # the counter only grows from its start
+            if counted:
+                self.nonneg_counters.add(i)
+            try:
+                out.append(self.counted_loop(s, i, binop("<", var(i), stop), auto, inc, None, boundary))
+            finally:
+                self.nonneg_counters.discard(i)
             return out
         if callee == "enumerate":
             if not (isinstance(tgt, ast.Tuple) and len(tgt.elts) == 2 and all(isinstance(e, ast.Name) for e in tgt.elts)):
@@ -628,10 +1029,12 @@ class FunctionLowerer:
             inc = {"kind": "assign", "target": i, "value": binop("+", var(i), num(1)), "line": line}
             elem = (x, sty.elem, {"kind": "index", "obj": seq, "idx": var(i)})
             self.iterating.append(args[0].id)
+            self.nonneg_counters.add(i)
             try:
                 out.append(self.counted_loop(s, i, binop("<", var(i), length(seq)), auto, inc, elem, boundary))
             finally:
                 self.iterating.pop()
+                self.nonneg_counters.discard(i)
             return out
         if isinstance(tgt, ast.Tuple):
             raise _err("tuple loop targets are only supported with enumerate(...)", s)
@@ -741,26 +1144,47 @@ class FunctionLowerer:
 
     # ── expressions ──────────────────────────────────────────
 
+    @staticmethod
+    def assignable(got: PyType, want: PyType) -> bool:
+        """A value of type ``got`` may be stored where ``want`` is expected: the same type, ``None``
+        or a payload into an ``Optional`` (the engine wraps it), a narrowed union arm into its union."""
+        got = got.widen()
+        if got == want or ANY in (got, want):
+            return True
+        if want.kind == "optional":
+            assert want.elem is not None
+            return got == NONE or FunctionLowerer.assignable(got, want.elem)
+        return False
+
     def expect(self, got: PyType, want: PyType | None, node: ast.AST, what: str) -> None:
-        if want is not None and got != want and ANY not in (got, want):
+        if want is not None and not self.assignable(got, want):
             raise _err(f"{what} a value of type '{got}', expected '{want}'", node)
 
     def check_type(self, got: PyType, want: PyType, a: Annotation, what: str) -> None:
-        if got != want and ANY not in (got, want):
+        if not self.assignable(got, want):
             raise UnsupportedError(f"{what} a value of type '{got}', expected '{want}'", a.line, a.col)
 
     def cond(self, node: ast.expr) -> Raw:
         """A Python condition, as an explicit Raw IR bool (Python truthiness)."""
         if isinstance(node, ast.BoolOp):
-            op = "&&" if isinstance(node.op, ast.And) else "||"
-            parts = [self.cond(v) for v in node.values]
-            out = parts[0]
-            for p in parts[1:]:
-                out = binop(op, out, p)
-            return out
+            return self.bool_chain(node, self.cond)
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
             return self.negated(node.operand)
         return self.truthy(self.expr(node, share=False), node)
+
+    def bool_chain(self, node: ast.BoolOp, part: Any) -> Raw:
+        """``a and b and c`` / ``a or b``: each operand is lowered where the earlier ones decided the
+        chain goes on (true for `and`, false for `or`), so `x is not None and x > 0` narrows `x`."""
+        is_and = isinstance(node.op, ast.And)
+        facts: list[Fact] = []
+        out: Raw | None = None
+        for v in node.values:
+            with self.assuming(facts):
+                p = part(v)
+            out = p if out is None else binop("&&" if is_and else "||", out, p)
+            facts = facts + self.facts(v, is_and)
+        assert out is not None
+        return out
 
     def truthy(self, e: Typed, node: ast.AST) -> Raw:
         raw, ty = e
@@ -770,6 +1194,14 @@ class FunctionLowerer:
             return binop("!==", raw, num(0))
         if ty.is_list:
             return binop(">", length(raw), num(0))
+        if ty.kind == "optional":
+            assert ty.elem is not None
+            if not self.types.always_truthy(ty.elem):
+                raise _err(f"truthiness of '{ty}' also depends on the value (a falsy '{ty.elem}' is false too); "
+                           "write 'x is not None'", node)
+            return binop("!==", raw, dict(NONE_RAW))
+        if self.types.always_truthy(ty):
+            return {"kind": "bool", "value": True}
         raise _err(f"truthiness of '{ty}' is not supported", node)
 
     def negated(self, node: ast.expr) -> Raw:
@@ -782,6 +1214,11 @@ class FunctionLowerer:
                 return binop("===", length(raw), num(0))
             if ty in (BOOL, ANY):
                 return unop("!", raw)
+            if ty.kind == "optional":
+                present = self.truthy((raw, ty), node)
+                return binop("===", present["left"], present["right"])
+            if self.types.always_truthy(ty):
+                return {"kind": "bool", "value": False}
             raise _err(f"truthiness of '{ty}' is not supported", node)
         return unop("!", self.cond(node))
 
@@ -806,7 +1243,9 @@ class FunctionLowerer:
             if isinstance(v, float):
                 raise _err("float literals are not supported: Python floats round", node)
             if v is None:
-                raise _err("'None' is not supported yet", node)
+                return dict(NONE_RAW), NONE
+            if isinstance(v, str):
+                return self.string_literal(node, v, expected)
             raise _err(f"{type(v).__name__} literals are not supported yet", node)
         if isinstance(node, ast.Name):
             return self.name(node, share)
@@ -821,21 +1260,28 @@ class FunctionLowerer:
                 return (unop("-", raw) if isinstance(node.op, ast.USub) else raw), INT
             raise _err("'~' is not supported yet", node)
         if isinstance(node, ast.BoolOp):
-            parts = [self.expr(v, share=False) for v in node.values]
             word = "and" if isinstance(node.op, ast.And) else "or"
-            if any(t not in (BOOL, ANY) for _, t in parts):
-                raise _err(f"'{word}' on non-bool operands in a value position returns an operand, "
-                           f"not a bool; compare explicitly (e.g. 'x != 0')", node)
-            out = parts[0][0]
-            for p, _ in parts[1:]:
-                out = binop("&&" if word == "and" else "||", out, p)
-            return out, BOOL
+
+            def operand(v: ast.expr) -> Raw:
+                raw, t = self.expr(v, share=False)
+                if t not in (BOOL, ANY):
+                    raise _err(f"'{word}' on non-bool operands in a value position returns an operand, "
+                               f"not a bool; compare explicitly (e.g. 'x != 0')", node)
+                return raw
+            return self.bool_chain(node, operand), BOOL
         if isinstance(node, ast.Compare):
             return self.compare(node), BOOL
         if isinstance(node, ast.IfExp):
             cond = self.cond(node.test)
-            a, ta = self.expr(node.body, expected, share)
-            b, tb = self.expr(node.orelse, expected if ta == ANY else ta, share)
+            with self.assuming(self.facts(node.test, True)):
+                a, ta = self.expr(node.body, expected, share)
+            with self.assuming(self.facts(node.test, False)):
+                b, tb = self.expr(node.orelse, expected if ta == ANY or ta == NONE else ta.widen(), share)
+            ta, tb = ta.widen(), tb.widen()
+            if expected is not None and expected.kind == "optional" and NONE in (ta, tb):
+                self.expect(ta, expected, node.body, "the conditional expression's first branch is")
+                self.expect(tb, expected, node.orelse, "the conditional expression's second branch is")
+                return {"kind": "conditional", "cond": cond, "then": a, "else": b}, expected
             if ta != tb and ANY not in (ta, tb):
                 raise _err(f"conditional expression branches have different types '{ta}' and '{tb}'", node)
             return {"kind": "conditional", "cond": cond, "then": a, "else": b}, (ta if ta != ANY else tb)
@@ -847,8 +1293,14 @@ class FunctionLowerer:
             return self.subscript(node)
         if isinstance(node, ast.ListComp):
             return self.list_comp(node)
-        if isinstance(node, (ast.Tuple, ast.Dict, ast.Set, ast.SetComp, ast.DictComp, ast.GeneratorExp,
-                             ast.Attribute, ast.JoinedStr, ast.Lambda, ast.Starred)):
+        if isinstance(node, ast.Attribute):
+            return self.attribute(node)
+        if isinstance(node, ast.Tuple):
+            return self.tuple_literal(node, expected)
+        if isinstance(node, ast.Dict) and expected is not None and expected.kind == "record":
+            return self.typeddict_literal(node, expected)
+        if isinstance(node, (ast.Dict, ast.Set, ast.SetComp, ast.DictComp, ast.GeneratorExp,
+                             ast.JoinedStr, ast.Lambda, ast.Starred)):
             raise _err(f"'{ast.unparse(node)}' is not supported yet", node)
         raise _err(f"'{ast.unparse(node)}' is not supported", node)
 
@@ -860,11 +1312,18 @@ class FunctionLowerer:
                 raise _err(f"ghost variable '{n}' cannot be used in code", node)
             if ty.is_list and not self.in_spec:
                 self.uses.setdefault(n, []).append(_Use(share, node))
+            nt = self.narrowing((n,))
+            if nt is not None and nt.kind != "variant":
+                ty = nt  # `x` after `x is not None`: the payload
             return var(self.ir_name(n)), ty
         if self.in_spec and n == "result":
             if not self.allow_result:
                 raise _err("'result' is only valid in '#@ ensures'", node)
-            return {"kind": "result"}, self.sig.returns
+            nt = self.narrowing(("result",))
+            return {"kind": "result"}, (nt if nt is not None and nt.kind != "variant" else self.sig.returns)
+        if self.types.get(n) is not None:
+            raise _err(f"'{n}' is a type; it is only usable in annotations, constructor calls, isinstance and "
+                       "patterns", node)
         if n in self.loop_expired:
             raise _err(f"'{n}' is not available after its loop (Python leaves it at the last element, "
                        f"or unbound if the loop never ran); keep the value you need in another variable", node)
@@ -927,47 +1386,359 @@ class FunctionLowerer:
                            "(Python evaluates it once); bind it to a variable first", node)
         out: Raw | None = None
         lowered: list[Typed | None] = [None] * len(operands)
+
+        def lower(k: int, expected: PyType | None = None) -> Typed:
+            got = lowered[k]
+            if got is None:
+                got = lowered[k] = self.expr(operands[k], expected, share=False)
+            return got
+
         for i, op in enumerate(node.ops):
+            a, b = operands[i], operands[i + 1]
+            src = _CMP_SRC.get(type(op), "is" if isinstance(op, ast.Is) else "is not"
+                               if isinstance(op, ast.IsNot) else "in")
             if isinstance(op, (ast.Is, ast.IsNot)):
-                raise _err("'is' is only supported against None", node)
-            if lowered[i] is None:
-                lowered[i] = self.expr(operands[i], share=False)
-            l, lt = lowered[i]  # type: ignore[misc]
-            if isinstance(op, (ast.In, ast.NotIn)):
-                r, rt = self.expr(operands[i + 1], list_of(lt) if lt != ANY else None, share=False)
-                lowered[i + 1] = (r, rt)
+                c = self.identity(a, b, op, node)
+            elif isinstance(op, (ast.In, ast.NotIn)):
+                l, lt = lower(i)
+                if isinstance(b, ast.List) and lt.widen().kind in ("enum", "literal"):
+                    # A literal list of enum members has no element type the engine could read off
+                    # `includes`; spell out Python's element-wise `==` instead.
+                    c = self.in_literal_list(a, l, lt.widen(), b, node)
+                    c = unop("!", c) if isinstance(op, ast.NotIn) else c
+                    out = c if out is None else binop("&&", out, c)
+                    continue
+                r, rt = lower(i + 1, list_of(lt) if lt not in (ANY, NONE) else None)
                 if not rt.is_list and rt != ANY:
                     raise _err(f"'in' needs a list on the right, got '{rt}'", node)
+                lt = lt.widen()
                 if rt.is_list and lt != rt.elem and lt != ANY:
                     raise _err(f"'in' between '{lt}' and '{rt}'", node)
                 c = method(r, "includes", l)
                 c = unop("!", c) if isinstance(op, ast.NotIn) else c
+            elif src in ("==", "!=") and (_is_none(a) or _is_none(b)):
+                raise _err(f"'{src} None' is not supported; write '{'is' if src == '==' else 'is not'} None'", node)
+            elif src in ("==", "!=") and (isinstance(a, ast.Tuple) or isinstance(b, ast.Tuple)):
+                c = self.tuple_equality(i, operands, lower, src, node)
             else:
-                if lowered[i + 1] is None:
-                    lowered[i + 1] = self.expr(operands[i + 1], lt if lt.is_list else None, share=False)
-                r, rt = lowered[i + 1]  # type: ignore[misc]
-                src = _CMP_SRC[type(op)]
+                if _is_str(a) and lowered[i] is None:
+                    r, rt = lower(i + 1)
+                    l, lt = lower(i, rt)
+                else:
+                    l, lt = lower(i)
+                    r, rt = lower(i + 1, lt.widen() if lt not in (ANY, NONE) else None)
+                lt, rt = lt.widen(), rt.widen()
                 if lt.is_list and rt.is_list and lt != rt:
                     # An empty literal adapts to the other side's element type.
                     raise _err(f"'{src}' between '{lt}' and '{rt}' is not supported", node)
-                if lt != rt and ANY not in (lt, rt):
+                if not self.comparable(lt, rt):
                     raise _err(f"'{src}' between '{lt}' and '{rt}' is not supported "
                                f"(bool is an int subclass in Python; compare like types)", node)
                 if src in ("<", "<=", ">", ">="):
                     if BOOL in (lt, rt):
                         raise _err(f"'{src}' on 'bool' is not supported", node)
-                    if lt.is_list:
-                        raise _err(f"'{src}' on '{lt}' is not supported", node)
+                    if lt not in (INT, ANY) or rt not in (INT, ANY):
+                        raise _err(f"'{src}' on '{lt if lt not in (INT, ANY) else rt}' is not supported", node)
                 c = binop(_CMP[type(op)], l, r)
             out = c if out is None else binop("&&", out, c)
         assert out is not None
         return out
+
+    def in_literal_list(self, a: ast.expr, l: Raw, lt: PyType, b: ast.List, node: ast.Compare) -> Raw:
+        if not b.elts:
+            return {"kind": "bool", "value": False}
+        if not self.is_simple(a) or not all(self.is_simple(e) for e in b.elts):
+            raise _err("'in' on a literal list of enum values: bind the operands to variables first", node)
+        parts = []
+        for e in b.elts:
+            r, rt = self.expr(e, lt, share=False)
+            if rt.widen() != lt:
+                raise _err(f"'in' between '{lt}' and a list holding '{rt}'", e)
+            parts.append(binop("===", copy.deepcopy(l), r))
+        out = parts[0]
+        for p in parts[1:]:
+            out = binop("||", out, p)
+        return out
+
+    @staticmethod
+    def comparable(lt: PyType, rt: PyType) -> bool:
+        """``==`` between the two types is the model's equality: the same type, or an optional
+        and its payload (Python: `None == 3` is False, as the engine's optional comparison)."""
+        if lt == rt or ANY in (lt, rt):
+            return True
+        return (lt.kind == "optional" and lt.elem == rt) or (rt.kind == "optional" and rt.elem == lt)
+
+    def identity(self, a: ast.expr, b: ast.expr, op: ast.cmpop, node: ast.Compare) -> Raw:
+        """``x is None`` / ``x is not None`` (strict against the `undefined` sentinel), and ``is``
+        between members of one enum (members are singletons: identity is equality)."""
+        sym = "===" if isinstance(op, ast.Is) else "!=="
+        if _is_none(a) or _is_none(b):
+            other = b if _is_none(a) else a
+            if _is_none(other):
+                raise _err("'None is None' is not supported", node)
+            raw, _ = self.expr(other, share=False)
+            ty = self.storage_type(other)
+            if ty is None or ty.kind != "optional":
+                raise _err(f"'{ast.unparse(node)}': '{ast.unparse(other)}' is a '{ty}', which is never None",
+                           node)
+            return binop(sym, raw, dict(NONE_RAW)) if other is a else binop(sym, dict(NONE_RAW), raw)
+        l, lt = self.expr(a, share=False)
+        r, rt = self.expr(b, share=False)
+        if lt.kind == "enum" and lt == rt:
+            return binop(sym, l, r)
+        raise _err("'is' is only supported against None (and between members of one enum)", node)
+
+    def storage_type(self, node: ast.expr) -> PyType | None:
+        """The declared type of ``node`` (an access path keeps its optional type even where it is narrowed)."""
+        p = self.path_of(node)
+        if p is None:
+            return self.expr(node, share=False)[1]
+        if isinstance(node, ast.Name):
+            return self.lookup(node.id) if p != ("result",) else self.sig.returns
+        assert isinstance(node, (ast.Attribute, ast.Subscript))
+        bt = self.path_type(node.value)
+        decl = self.record_decl(bt) if bt is not None else None
+        return decl.field_type(p[-1]) if decl is not None else None
+
+    def tuple_equality(self, i: int, operands: list[ast.expr], lower: Any, src: str, node: ast.Compare) -> Raw:
+        """``t == (a, b)``: Python compares tuples element by element; a literal has no tuple type
+        of its own in Raw IR, so the comparison is spelled out per slot."""
+        sides: list[list[Typed]] = []
+        for k in (i, i + 1):
+            e = operands[k]
+            if isinstance(e, ast.Tuple):
+                sides.append([self.expr(x, share=False) for x in e.elts])
+                continue
+            raw, ty = lower(k)
+            if ty.kind != "tuple":
+                raise _err(f"'{src}' between '{ty}' and a tuple is not supported", node)
+            if has_call(raw):
+                raise _err("compare a tuple with a literal only through a variable (it is read once per "
+                           "element); bind it first", node)
+            sides.append([({"kind": "index", "obj": raw, "idx": num(j)}, t) for j, t in enumerate(ty.elems)])
+        left, right = sides
+        if len(left) != len(right):
+            raise _err(f"'{src}' between tuples of different lengths is always "
+                       f"{'False' if src == '==' else 'True'}; not supported", node)
+        parts = []
+        for (l, lt), (r, rt) in zip(left, right):
+            if lt.kind == "tuple" or rt.kind == "tuple":
+                raise _err("nested tuples in a tuple comparison are not supported", node)
+            if not self.comparable(lt.widen(), rt.widen()):
+                raise _err(f"'{src}' between '{lt}' and '{rt}' is not supported", node)
+            parts.append(binop("===", l, r))
+        eq = conj(parts)
+        return eq if src == "==" else unop("!", eq)
 
     @staticmethod
     def is_simple(node: ast.expr) -> bool:
         """Safe to evaluate twice: subset expressions have no side effects, so only
         calls (which the engine may lift into separate statements) are excluded."""
         return not any(isinstance(n, ast.Call) for n in ast.walk(node))
+
+    # ── records, enums, literals, tuples ─────────────────────
+
+    def string_literal(self, node: ast.expr, v: str, expected: PyType | None) -> Typed:
+        """A string is a value of a ``Literal`` type (a constructor of its string union) where one is expected."""
+        want = expected.elem if expected is not None and expected.kind == "optional" else expected
+        if want is not None and want.kind == "literal":
+            t = self.types.get(want.name)
+            assert t is not None
+            if v not in t.members:
+                raise _err(f"{v!r} is not a value of '{want}' ({', '.join(map(repr, t.members))})", node)
+            return string(v), want
+        raise _err("string values are supported only where a Literal type is expected "
+                   "(str itself is planned for M4)", node)
+
+    def attribute(self, node: ast.Attribute) -> Typed:
+        base = node.value
+        if isinstance(base, ast.Name) and self.lookup(base.id) is None:
+            t = self.types.get(base.id)
+            if t is not None and t.kind == "enum":
+                if node.attr not in t.members:
+                    raise _err(f"'{t.name}' has no member '{node.attr}'", node)
+                # A member is the constructor of the enum's string union (the engine coerces it by type).
+                return string(node.attr), t.pytype
+        obj, oty = self.expr(base, share=False)
+        if oty.kind == "enum" and node.attr in ("value", "name"):
+            raise _err(f"'.{node.attr}' of an enum member is not supported yet; compare members directly", node)
+        if oty.kind == "record":
+            decl = self.types.get(oty.name)
+            assert decl is not None
+            if decl.style == "typeddict":
+                raise _err(f"a TypedDict has no attributes; read the key with ['{node.attr}']", node)
+            return self.field_read(obj, decl, node.attr, node)
+        if oty.kind == "union":
+            return self.field_read(obj, self.narrowed_arm(base, oty, node.attr, node), node.attr, node)
+        raise _err(f"attribute '.{node.attr}' of '{oty}' is not supported", node)
+
+    def narrowed_arm(self, base: ast.expr, uty: PyType, fname: str, node: ast.AST) -> UserType:
+        p = self.path_of(base)
+        nt = self.narrowing(p) if p is not None else None
+        if nt is None or nt.kind != "variant":
+            u = self.types.get(uty.name)
+            assert u is not None
+            raise _err(f"'{ast.unparse(base)}' is a '{uty}' (one of {', '.join(u.variants)}); narrow it with "
+                       f"isinstance or match before reading '{fname}'", node)
+        decl = self.types.get(nt.name)
+        assert decl is not None
+        return decl
+
+    def field_read(self, obj: Raw, decl: UserType, fname: str, node: ast.expr) -> Typed:
+        fty = decl.field_type(fname)
+        if fty is None:
+            raise _err(f"'{decl.name}' has no field '{fname}'", node)
+        p = self.path_of(node)
+        nt = self.narrowing(p) if p is not None else None
+        if nt is not None and nt.kind != "variant":
+            fty = nt
+        return field_(obj, fname), fty
+
+    def typeddict_read(self, obj: Raw, oty: PyType, node: ast.Subscript) -> Typed:
+        decl = self.types.get(oty.name)
+        assert decl is not None
+        key = node.slice
+        if decl.style != "typeddict" or not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
+            what = {"namedtuple": "a NamedTuple is read by field name (indexing is not supported yet)",
+                    "dataclass": "a dataclass is read by field name"}.get(decl.style, f"indexing '{oty}'")
+            raise _err(f"'{ast.unparse(node)}': {what}", node)
+        return self.field_read(obj, decl, key.value, node)
+
+    def tuple_index(self, seq: Raw, sty: PyType, node: ast.Subscript) -> Typed:
+        k_node = node.slice
+        k: int | None = None
+        if isinstance(k_node, ast.Constant) and type(k_node.value) is int:
+            k = k_node.value
+        elif (isinstance(k_node, ast.UnaryOp) and isinstance(k_node.op, ast.USub)
+              and isinstance(k_node.operand, ast.Constant) and type(k_node.operand.value) is int):
+            k = -k_node.operand.value
+        if k is None:
+            raise _err("a tuple index must be an integer literal (each slot has its own type)", node)
+        n = len(sty.elems)
+        if not -n <= k < n:
+            raise _err(f"tuple index {k} is out of range for '{sty}' (Python raises IndexError)", node)
+        k = k % n
+        return {"kind": "index", "obj": seq, "idx": num(k)}, sty.elems[k]
+
+    def tuple_literal(self, node: ast.Tuple, expected: PyType | None) -> Typed:
+        if len(node.elts) < 2:
+            raise _err("tuples need at least two elements", node)
+        slots = expected.elems if (expected is not None and expected.kind == "tuple"
+                                   and len(expected.elems) == len(node.elts)) else None
+        elems: list[Raw] = []
+        tys: list[PyType] = []
+        for i, e in enumerate(node.elts):
+            if isinstance(e, ast.Starred):
+                raise _err("'*' unpacking in tuple literals is not supported", e)
+            slot = slots[i] if slots is not None else None
+            # Stored in the tuple: a list element is shared with it.
+            raw, t = self.expr(e, slot)
+            if slot is not None:
+                self.expect(t, slot, e, f"slot {i} of '{expected}' gets")
+                t = slot
+            elif t in (NONE, ANY):
+                raise _err("cannot infer the type of this tuple; annotate the variable", e)
+            elems.append(raw)
+            tys.append(t.widen())
+        return {"kind": "arrayLiteral", "elems": elems}, tuple_of(*tys)
+
+    def typeddict_literal(self, node: ast.Dict, expected: PyType) -> Typed:
+        decl = self.types.get(expected.name)
+        assert decl is not None
+        if decl.style != "typeddict":
+            raise _err(f"a dict literal is not a '{expected}' (only a TypedDict is built from one)", node)
+        given: dict[str, ast.expr] = {}
+        for k, v in zip(node.keys, node.values):
+            if k is None:
+                raise _err("'**' in a TypedDict literal is not supported", v)
+            if not (isinstance(k, ast.Constant) and isinstance(k.value, str)):
+                raise _err("TypedDict keys must be string literals", k)
+            if k.value in given:
+                raise _err(f"key {k.value!r} is given twice", k)
+            given[k.value] = v
+        return self.record_value(decl, given, node)
+
+    def record_value(self, decl: UserType, given: dict[str, ast.expr], node: ast.expr) -> Typed:
+        fields = [f for f, _ in decl.fields]
+        extra = [f for f in given if f not in fields]
+        if extra:
+            raise _err(f"'{decl.name}' has no field '{extra[0]}'", given[extra[0]])
+        missing = [f for f in fields if f not in given]
+        if missing:
+            raise _err(f"'{decl.name}' needs every field; missing {', '.join(repr(m) for m in missing)}", node)
+        values: list[Raw] = []
+        for f, fty in decl.fields:
+            # Stored in the record: a list passed in is shared with it (no later in-place change).
+            raw, t = self.expr(given[f], fty)
+            self.expect(t, fty, given[f], f"field '{f}' of '{decl.name}' gets")
+            values.append({"name": f, "value": raw})
+        rty = decl.pytype
+        if decl.union is not None:
+            values.insert(0, {"name": TypeTable.DISCRIMINANT, "value": string(decl.name)})
+            rty = PyType("union", name=decl.union)
+        return {"kind": "record", "spread": None, "fields": values, **_asserted(rty)}, rty
+
+    def construct(self, decl: UserType, node: ast.Call) -> Typed:
+        """``P(a, b)`` / ``P(f=a, g=b)``: a record literal (a union arm's carries its class as the tag)."""
+        if decl.style == "typeddict" and node.args:
+            raise _err(f"a TypedDict is built from keyword arguments ('{decl.name}(key=...)')", node)
+        fields = [f for f, _ in decl.fields]
+        if len(node.args) > len(fields):
+            raise _err(f"'{decl.name}' takes {len(fields)} field(s), got {len(node.args)} positional argument(s)",
+                       node)
+        given: dict[str, ast.expr] = {}
+        for f, a in zip(fields, node.args):
+            if isinstance(a, ast.Starred):
+                raise _err("'*' arguments are not supported", a)
+            given[f] = a
+        for kw in node.keywords:
+            if kw.arg is None:
+                raise _err("'**' arguments are not supported", kw.value)
+            if kw.arg in given:
+                raise _err(f"field '{kw.arg}' of '{decl.name}' is given twice", kw.value)
+            given[kw.arg] = kw.value
+        return self.record_value(decl, given, node)
+
+    def replace(self, node: ast.Call) -> Typed:
+        """``dataclasses.replace(p, f=v)``: a copy of the frozen dataclass ``p`` with fields changed."""
+        if len(node.args) != 1 or not node.keywords:
+            raise _err("dataclasses.replace is written 'replace(p, field=value, ...)'", node)
+        obj, oty = self.expr(node.args[0], share=False)
+        decl = self.types.get(oty.name) if oty.kind == "record" else None
+        if decl is None or decl.style != "dataclass":
+            raise _err(f"dataclasses.replace needs a frozen dataclass, got '{oty}'", node)
+        values: list[Raw] = []
+        seen: set[str] = set()
+        for kw in node.keywords:
+            if kw.arg is None:
+                raise _err("'**' arguments are not supported", kw.value)
+            fty = decl.field_type(kw.arg)
+            if fty is None:
+                raise _err(f"'{decl.name}' has no field '{kw.arg}'", kw.value)
+            if kw.arg in seen:
+                raise _err(f"field '{kw.arg}' is given twice", kw.value)
+            seen.add(kw.arg)
+            raw, t = self.expr(kw.value, fty)
+            self.expect(t, fty, kw.value, f"field '{kw.arg}' of '{decl.name}' gets")
+            values.append({"name": kw.arg, "value": raw})
+        return {"kind": "record", "spread": _clone(obj), "fields": values, **_asserted(oty)}, oty
+
+    def isinstance_(self, node: ast.Call) -> Typed:
+        """``isinstance(u, C)`` on a union of dataclasses: a test of the (synthetic) class tag."""
+        if len(node.args) != 2 or node.keywords:
+            raise _err("isinstance takes a value and a class", node)
+        cls = node.args[1]
+        if not isinstance(cls, ast.Name):
+            raise _err("isinstance is supported with a single class (not a tuple of classes)", cls)
+        obj, oty = self.expr(node.args[0], share=False)
+        oty = oty.widen()
+        if oty.kind != "union":
+            raise _err(f"isinstance is supported on a union of dataclasses, got '{oty}'", node)
+        u = self.types.get(oty.name)
+        assert u is not None
+        if cls.id not in u.variants:
+            raise _err(f"'{cls.id}' is not an arm of '{u.name}' ({', '.join(u.variants)})", cls)
+        return binop("===", field_(obj, TypeTable.DISCRIMINANT), string(cls.id)), BOOL
 
     # ── lists ────────────────────────────────────────────────
 
@@ -988,18 +1759,51 @@ class FunctionLowerer:
         return {"kind": "arrayLiteral", "elems": elems}, list_of(ety)
 
     def index_expr(self, seq: Raw, idx_node: ast.expr) -> Raw:
-        """A list index. A negative literal counts from the end, as in Python; any other
-        index must be proven in range by the verifier (Dafny's bounds check)."""
+        """A list index, read as Python does: ``-len(xs) <= i < len(xs)``, a negative index counting
+        from the end. A negative literal becomes ``len - k``; an index that may be negative becomes
+        ``i if i >= 0 else len + i``, so the verifier proves exactly Python's range. An index known
+        to be non-negative (a literal, ``len``, a ``nat``, a counter from a non-negative start)
+        stays as it is. In specs the index must be proven non-negative (Dafny checks it)."""
         if (isinstance(idx_node, ast.UnaryOp) and isinstance(idx_node.op, ast.USub)
                 and isinstance(idx_node.operand, ast.Constant) and type(idx_node.operand.value) is int):
             k = idx_node.operand.value
             return num(0) if k == 0 else binop("-", length(seq), num(k))
         raw, ty = self.expr(idx_node)
         self.need_int(ty, idx_node, "a list index")
-        return raw
+        if self.in_spec or self.nonneg(idx_node):
+            return raw
+        if has_call(raw) or has_call(seq):
+            raise _err("an index that may be negative is read twice (Python counts it from the end); "
+                       "bind the list and the index to variables first", idx_node)
+        return {"kind": "conditional", "cond": binop(">=", raw, num(0)), "then": raw,
+                "else": binop("+", length(seq), copy.deepcopy(raw))}
+
+    def nonneg(self, node: ast.expr) -> bool:
+        """``node`` is syntactically known to be ``>= 0``."""
+        if isinstance(node, ast.Constant):
+            return type(node.value) is int and node.value >= 0
+        if isinstance(node, ast.Name):
+            return node.id in self.nonneg_counters or node.id in self.nat_names
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "len"
+                and node.func.id not in self.local_names):
+            return True
+        if isinstance(node, ast.BinOp):
+            positive_literal = (isinstance(node.right, ast.Constant) and type(node.right.value) is int
+                                and node.right.value > 0)
+            if isinstance(node.op, (ast.Add, ast.Mult)):
+                return self.nonneg(node.left) and self.nonneg(node.right)
+            if isinstance(node.op, ast.FloorDiv):
+                return self.nonneg(node.left) and positive_literal
+            if isinstance(node.op, ast.Mod):
+                return positive_literal  # floored modulo takes the divisor's sign
+        return False
 
     def subscript(self, node: ast.Subscript) -> Typed:
         seq, sty = self.expr(node.value, share=False)
+        if sty.kind == "tuple":
+            return self.tuple_index(seq, sty, node)
+        if sty.kind in ("record", "union"):
+            return self.typeddict_read(seq, sty, node)
         if not sty.is_list:
             raise _err(f"indexing '{sty}' is not supported yet", node)
         assert sty.elem is not None
@@ -1115,6 +1919,8 @@ class FunctionLowerer:
                     assert sty.elem is not None
                     if not sty.elem.known:
                         raise _err("cannot infer the element type to quantify over; annotate it", node)
+                    if sty.elem.has_tuple:
+                        raise _err("quantifying over tuples is not supported", node)
                     xty, vt = sty.elem, sty.elem.raw
                     domain = [method(seq, "includes", var(ir_x))]
                 self.frames[-1].names[x] = xty
@@ -1146,6 +1952,28 @@ class FunctionLowerer:
     def call(self, node: ast.Call, expected: PyType | None = None, share: bool = True) -> Typed:
         if self.in_spec and isinstance(node.func, ast.Name) and node.func.id in ("forall", "exists"):
             return self.quantifier(node.func.id, node)
+        f = node.func
+        if isinstance(f, ast.Name) and f.id not in self.local_names and self.lookup(f.id) is None:
+            ut = self.types.get(f.id)
+            if ut is not None:
+                if ut.kind == "enum":
+                    raise _err(f"'{f.id}(...)' is not supported; use a member, e.g. '{f.id}.{ut.members[0]}'", node)
+                if ut.kind != "record":
+                    raise _err(f"'{f.id}(...)' is not supported; '{f.id}' is a type alias", node)
+                return self.construct(ut, node)
+            if f.id == "replace" and "replace" in self.imported:
+                return self.replace(node)
+            if f.id == "isinstance":
+                return self.isinstance_(node)
+        if (isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id == "dataclasses"
+                and "dataclasses" in self.imported and self.lookup("dataclasses") is None):
+            if f.attr == "replace":
+                return self.replace(node)
+            raise _err(f"'dataclasses.{f.attr}' is not supported", node)
+        if isinstance(f, ast.Attribute) and f.attr == "pop":
+            rty = self.static_type(f.value)
+            if rty is not None and rty.is_list:
+                return self.pop_call(node, f, rty)
         if node.keywords:
             raise _err("keyword arguments are not supported", node)
         if any(isinstance(a, ast.Starred) for a in node.args):
@@ -1167,7 +1995,10 @@ class FunctionLowerer:
         if name in self.functions:
             return self.user_call(self.functions[name], node)
         if name in (specs.IMPLIES, specs.IFF) and self.in_spec:
-            a, b = (self.cond(x) for x in node.args)
+            a = self.cond(node.args[0])
+            # As upstream: the premise of `==>` narrows the conclusion (`x is not None ==> x > 0`).
+            with self.assuming(self.facts(node.args[0], True) if name == specs.IMPLIES else []):
+                b = self.cond(node.args[1])
             return binop("==>" if name == specs.IMPLIES else "<==>", a, b), BOOL
         if name in ("all", "any"):
             return self.all_any(name, node)
@@ -1228,6 +2059,21 @@ class FunctionLowerer:
             return {"kind": "call", "fn": var(name), "args": [a for a, _ in args]}, ANY
         raise _err(f"unknown function '{name}'", node)
 
+    def pop_call(self, node: ast.Call, f: ast.Attribute, rty: PyType) -> Typed:
+        """``xs.pop()``: removes and returns the last element. Python raises IndexError on an empty
+        list, so the model is the engine's asserted ``pop()!`` (it requires a non-empty list)."""
+        if node is not self.pop_node:
+            raise _err("'pop()' is supported only as 'x = xs.pop()' or as a statement 'xs.pop()'", node)
+        if node.args or node.keywords:
+            raise _err("'pop(i)' is not supported yet; only 'pop()' (the last element)", node)
+        if not isinstance(f.value, ast.Name):
+            raise _err("nested in-place modification (e.g. 'a[i].pop()') is not supported", node)
+        name = f.value.id
+        self.no_ghost(name, node)
+        self.mutate(name, node)
+        assert rty.elem is not None
+        return {"kind": "nonNull", "expr": method(var(name), "pop")}, rty.elem
+
     def user_call(self, sig: Signature, node: ast.Call) -> Typed:
         if self.verify_mode and not sig.verified:
             raise _err(f"'{self.sig.name}' calls '{sig.name}', which is not marked '#@ verify'", node)
@@ -1254,7 +2100,9 @@ class FunctionLowerer:
         elif ty_text == "nat":
             kty, vt = INT, "nat"
         else:
-            kty = from_type_text(ty_text, node.lineno)
+            kty = from_type_text(ty_text, node.lineno, self.types)
+            if kty.has_tuple:
+                raise _err("quantifying over tuples is not supported", node)
             vt = kty.raw
         ir_k = self.binder(k, [])
         self.push()
@@ -1320,6 +2168,23 @@ def _clone(raw: Raw) -> Raw:
     return raw
 
 
+def _is_none(node: ast.expr) -> bool:
+    return isinstance(node, ast.Constant) and node.value is None
+
+
+def _is_str(node: ast.expr) -> bool:
+    return isinstance(node, ast.Constant) and isinstance(node.value, str)
+
+
+def _is_pop(node: ast.expr) -> bool:
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "pop"
+
+
+def _asserted(ty: PyType) -> Raw:
+    """A record literal's asserted type (TS `{...} as T`): the engine types it without context."""
+    return {"assertedTsType": ty.raw, "assertedType": ty.ty}
+
+
 def _is_fresh(node: ast.expr) -> bool:
     """``node`` evaluates to a new list no other reference can see."""
     if isinstance(node, (ast.List, ast.ListComp)):
@@ -1346,6 +2211,19 @@ def _assigned_names(stmts: list[ast.stmt]) -> set[str]:
                 targets = [n.target]
             for t in targets:
                 out.update(x.id for x in ast.walk(t) if isinstance(x, ast.Name))
+            if isinstance(n, (ast.MatchAs, ast.MatchStar)) and n.name is not None:
+                out.add(n.name)
+    return out
+
+
+def _mutated_names(stmts: list[ast.stmt]) -> set[str]:
+    """Variables changed in place by a list method call (`xs.append(...)`, `xs.pop()`)."""
+    out: set[str] = set()
+    for s in stmts:
+        for n in ast.walk(s):
+            if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in CHANGES_RECEIVER
+                    and isinstance(n.func.value, ast.Name)):
+                out.add(n.func.value.id)
     return out
 
 
@@ -1359,14 +2237,21 @@ def _live_names(node: ast.expr) -> list[str]:
     return []
 
 
-def always_exits(stmts: list[ast.stmt]) -> bool:
-    """Every path through ``stmts`` ends in ``return`` or ``raise``."""
+def always_exits(stmts: list[ast.stmt], exhaustive: dict[int, bool] | None = None) -> bool:
+    """Every path through ``stmts`` ends in ``return`` or ``raise``. A ``match`` exits only if some case
+    always matches (``case _``, or the cases cover the enum / union; ``exhaustive``, keyed by
+    ``id(match)``, records what lowering found) and every case exits: Python falls through a
+    ``match`` that matches nothing."""
     for s in stmts:
         if isinstance(s, (ast.Return, ast.Raise)):
             return True
         if isinstance(s, ast.Assert) and isinstance(s.test, ast.Constant) and s.test.value is False:
             return True
-        if isinstance(s, ast.If) and always_exits(s.body) and always_exits(s.orelse):
+        if (isinstance(s, ast.If) and always_exits(s.body, exhaustive)
+                and always_exits(s.orelse, exhaustive)):
+            return True
+        if (isinstance(s, ast.Match) and (exhaustive or {}).get(id(s), False)
+                and all(always_exits(c.body, exhaustive) for c in s.cases)):
             return True
         if (isinstance(s, ast.While) and isinstance(s.test, ast.Constant) and s.test.value is True
                 and not any(isinstance(n, ast.Break) for n in _same_loop_nodes(s.body))):
@@ -1407,4 +2292,16 @@ def binding_counts(fn: ast.FunctionDef) -> Counter[str]:
         elif (isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
               and isinstance(node.value.func, ast.Attribute) and isinstance(node.value.func.value, ast.Name)):
             counts[node.value.func.value.id] += 2
+        elif isinstance(node, ast.Call) and _is_pop(node):
+            assert isinstance(node.func, ast.Attribute)
+            if isinstance(node.func.value, ast.Name):
+                counts[node.func.value.id] += 2  # `x = xs.pop()` changes xs
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name is not None:
+            counts[node.name] += 1
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, (ast.Tuple, ast.List)):
+                    for e in t.elts:
+                        if isinstance(e, ast.Name):
+                            counts[e.id] += 1
     return counts

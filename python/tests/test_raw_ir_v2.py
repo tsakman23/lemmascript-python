@@ -75,6 +75,8 @@ def check_types(env: dict[str, Any]) -> list[str]:
                 errs.append(f"{where}: let {v['name']} has a type but tsType null")
         elif k in ("havoc", "emptyCollection"):
             need(v.get("type"), f"{where}: {k}")
+        elif k == "ghostLet" and "type" in v:
+            need(v["type"], f"{where}: ghostLet {v['name']}")
         elif k == "record" and "assertedTsType" in v:
             need(v.get("assertedType"), f"{where}: record")
         elif k == "lambda":
@@ -93,7 +95,10 @@ def check_types(env: dict[str, Any]) -> list[str]:
             need(p.get("type"), f"{f['name']}: param {p['name']}")
         need(f.get("returnTy"), f"{f['name']}: returnTy")
         body([f["body"], f["requires"], f["ensures"], f["decreases"]], f["name"])
-    assert not (m["classes"] or m["externs"] or m["constants"] or m["typeDecls"]), "M2 emits only functions"
+    for d in m["typeDecls"]:
+        for fl in [*d.get("fields", []), *(fl for v in d.get("variants", []) for fl in v["fields"])]:
+            need(fl.get("type"), f"type {d['name']}: field {fl['name']}")
+    assert not (m["classes"] or m["externs"] or m["constants"]), "the frontend emits only functions and typeDecls"
     return errs
 
 
@@ -147,6 +152,11 @@ def check_bindings(f: dict[str, Any], functions: set[str]) -> list[str]:
             elif k == "while":
                 expr([s["cond"], s["invariants"], s["decreases"], s["doneWith"]], scope)
                 block(s["body"], scope)
+            elif k == "switch":
+                expr(s["expr"], scope)
+                for c in s["cases"]:
+                    block(c["body"], scope)
+                block(s["defaultBody"], scope)
             elif k == "forof":
                 expr(s["iterable"], scope)
                 inner = [*scope, set()]

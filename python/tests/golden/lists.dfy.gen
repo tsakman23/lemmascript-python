@@ -73,7 +73,7 @@ lemma MinOfSeqConcat(a: seq<int>, b: seq<int>)
 function ends(xs: seq<int>): int
   requires (|xs| >= 2)
 {
-  ((xs[0] + xs[(|xs| - 1)]) + xs[(|xs| - 2)])
+  ((xs[0] + xs[(|xs| - 1)]) + xs[(if ((|xs| - 2) >= 0) then (|xs| - 2) else (|xs| + (|xs| - 2)))])
 }
 
 function middle(xs: seq<int>, a: int): seq<int>

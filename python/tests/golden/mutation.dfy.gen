@@ -35,7 +35,7 @@ method build(n: int, xs: seq<int>) returns (res: seq<int>)
   out := (out + copy);
   out := (out + xs);
   out := (out + [0]);
-  out := out[(if (n == 0) then 0 else (n - 1)) := 9];
+  out := out[(if ((if (n == 0) then 0 else (n - 1)) >= 0) then (if (n == 0) then 0 else (n - 1)) else (|out| + (if (n == 0) then 0 else (n - 1)))) := 9];
   out := out[(|out| - 1) := (out[(|out| - 1)] + 1)];
   return out;
 }

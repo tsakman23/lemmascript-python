@@ -71,7 +71,9 @@ def test_len_index_and_negative_literal_index() -> None:
     f = fn("def f(xs: list[int], i: int) -> int:\n    #@ requires len(xs) > 0\n    return len(xs) + xs[i] + xs[0] + xs[-1]\n")
     assert f["requires"] == [B(">", LEN("xs"), N(0))]
     idx = lambda e: {"kind": "index", "obj": V("xs"), "idx": e}  # noqa: E731
-    assert ret(f["body"][0]) == B("+", B("+", B("+", LEN("xs"), idx(V("i"))), idx(N(0))),
+    # `i` may be negative: Python then counts from the end (M3).
+    from_end = {"kind": "conditional", "cond": B(">=", V("i"), N(0)), "then": V("i"), "else": B("+", LEN("xs"), V("i"))}
+    assert ret(f["body"][0]) == B("+", B("+", B("+", LEN("xs"), idx(from_end)), idx(N(0))),
                                   idx(B("-", LEN("xs"), N(1))))
 
 
@@ -232,8 +234,9 @@ def test_break_assert_and_ghost() -> None:
            "        #@ ghost seen = seen + 1\n"
            "    return r\n")
     b = f["body"]
-    # Ghost lets keep a parseSpecType-valid type string and carry no structured Ty.
-    assert b[1] == {"kind": "ghostLet", "name": "seen", "tsType": "int", "init": N(0), "line": 3}
+    # Ghost lets carry a structured Ty beside the parseSpecType-valid text (engine hook, M3).
+    assert b[1] == {"kind": "ghostLet", "name": "seen", "tsType": "int", "type": {"kind": "int"}, "init": N(0),
+                    "line": 3}
     w = b[4]
     assert w["body"][0] == {"kind": "assert", "expr": B(">=", V("i"), N(0)), "line": 5}
     assert w["body"][1]["then"][1] == {"kind": "break", "line": 8}
@@ -286,7 +289,7 @@ def test_in_place_updates_of_a_fresh_local() -> None:
      "nested in-place modification", 2),
     ("def f() -> int:\n    ys = [1]\n    for y in ys:\n        ys.append(y)\n    return 0\n",
      "'ys' is modified inside a loop over it", 4),
-    ("def f() -> int:\n    ys = [1]\n    x = ys.pop()\n    return x\n", "'pop' is not supported yet", 3),
+    ("def f() -> int:\n    ys = [1]\n    x = ys.pop(0)\n    return x\n", "'pop(i)' is not supported yet", 3),
 ])
 def test_aliasing_rules(src: str, message: str, line: int) -> None:
     rejects(src, message, line)

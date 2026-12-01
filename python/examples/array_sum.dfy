@@ -8,7 +8,7 @@ function sum_to(xs: seq<int>, n: int): int
   if (n == 0) then
     0
   else
-    (sum_to(xs, (n - 1)) + xs[(n - 1)])
+    (sum_to(xs, (n - 1)) + xs[(if ((n - 1) >= 0) then (n - 1) else (|xs| + (n - 1)))])
 }
 
 method total(xs: seq<int>) returns (res: int)

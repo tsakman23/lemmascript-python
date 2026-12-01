@@ -71,9 +71,9 @@ method binary_search(xs: seq<int>, target: int) returns (res: int)
     decreases ((hi - lo) + 1)
   {
     var mid := FloorDiv((lo + hi), 2);
-    if (xs[mid] == target) {
+    if (xs[(if (mid >= 0) then mid else (|xs| + mid))] == target) {
       return mid;
-    } else if (xs[mid] < target) {
+    } else if (xs[(if (mid >= 0) then mid else (|xs| + mid))] < target) {
       lo := (mid + 1);
       forall k | 0 <= k <= mid ensures xs[k] != target { sorted_mono(xs, k, mid); }
     } else {
