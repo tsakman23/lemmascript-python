@@ -843,6 +843,20 @@ def test_pre_source_wraps_requires_in_bool() -> None:
     assert "return bool(x) and bool(not x or y)" in src or "return bool(x) and bool(not x or bool(y))" in src, src
 
 
+def test_pre_source_keeps_the_source_annotations() -> None:
+    # An inline Literal's kind is a made-up name (`Literal_fast_slow`) the
+    # synthetic module could not resolve: it must reuse the source's text.
+    src = ('from typing import Literal, Optional\n\n\n'
+           'def speed(m: Literal["fast", "slow"], k: Optional[int]) -> int:\n'
+           '    #@ requires k is None or k > 0\n'
+           '    return 1\n')
+    c = contract("speed", [("m", "Literal_fast_slow"), ("k", "Optional[int]")], "int", ("k is None or k > 0",))
+    lit = {"Literal_fast_slow": {"kind": "literal", "values": ["fast", "slow"]}}
+    c = _WithDecls(**{**{f.name: getattr(c, f.name) for f in dataclasses.fields(c)}, "decls": lit})
+    out = model.pre_source(src, {"speed": c})
+    assert "def lsc_pre_speed(m: Literal['fast', 'slow'], k: Optional[int]) -> bool:" in out, out
+
+
 @needs_dafny
 def test_truthy_requires_build_and_agree(cache: Path) -> None:
     verdicts = check(FIXTURES / "truthy_pre.py", cache)
@@ -1404,6 +1418,7 @@ M3_FIXTURE_DECLS: dict[str, dict[str, Any]] = {
     "Shape": {"kind": "union", "variants": ["Circle", "Square"]},
     "Path": {"kind": "record", "style": "dataclass",
              "fields": [["start", "Point"], ["hops", "list[Point]"], ["end", "Optional[Point]"]]},
+    "Literal_on_off": {"kind": "literal", "values": ["on", "off"]},  # an inline Literal
 }
 NEEDS_DECLS = "needs M3 frontend: FnContract.decls"
 
@@ -1438,7 +1453,7 @@ def supply_decls(monkeypatch: pytest.MonkeyPatch, decls: dict[str, dict[str, Any
 def test_m3_fixture_passes(cache: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     supply_decls(monkeypatch, M3_FIXTURE_DECLS)
     verdicts = check(FIXTURES / "m3_ok.py", cache)
-    assert len(verdicts) == 13
+    assert len(verdicts) == 20
     for v in verdicts.values():
         assert v.status == "PASSED", v.describe()
         assert "not checked" not in v.detail, v.describe()  # precondition agreement included
@@ -1540,7 +1555,8 @@ def test_m3_frontend_reports_decls() -> None:
     decls = kinds.contract_decls(cons["relabel"])
     for name in ("Box", "Color"):
         assert decls.get(name) == M3_FIXTURE_DECLS[name], name
-    for fn, names in (("flip", ["Pair"]), ("toggle", ["Mode"]), ("grow", ["Shape", "Circle", "Square"])):
+    for fn, names in (("flip", ["Pair"]), ("toggle", ["Mode"]), ("grow", ["Shape", "Circle", "Square"]),
+                      ("power", ["Literal_on_off"])):
         decls = kinds.contract_decls(cons[fn])
         for name in names:
             assert decls.get(name) == M3_FIXTURE_DECLS[name], (fn, name)

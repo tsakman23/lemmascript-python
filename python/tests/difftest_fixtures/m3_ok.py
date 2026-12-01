@@ -135,3 +135,54 @@ def last_stop(p: Path) -> Point:
 def xs_of(ps: list[Point]) -> list[int]:
     #@ ensures len(result) == len(ps)
     return [p.x for p in ps]
+
+
+def warm(c: Color) -> bool:
+    #@ requires c != Color.BLUE
+    #@ ensures result == (c is Color.RED)
+    return c == Color.RED
+
+
+def name_len(c: Color) -> int:
+    match c:
+        case Color.RED:
+            return 3
+        case Color.GREEN:
+            return 5
+        case _:
+            return 4
+
+
+def size(s: Shape) -> int:
+    #@ requires not isinstance(s, Square) or s.side >= 0
+    #@ ensures isinstance(s, Circle) ==> result == s.r
+    match s:
+        case Circle(r=r):
+            return r
+        case Square(side=side):
+            return side
+
+
+def get_or(x: Optional[int], d: int) -> int:
+    #@ requires x is None or x >= 0
+    if x is None:
+        return d
+    return x
+
+
+def norm1(p: Optional[Point]) -> int:
+    #@ requires p is None or p.x >= 0
+    if p is None:
+        return 0
+    return p.x + abs(p.y)
+
+
+def power(m: Literal["on", "off"]) -> int:
+    if m == "on":
+        return 1
+    return 0
+
+
+def swap_pair(t: tuple[int, bool]) -> tuple[bool, int]:
+    #@ ensures result[0] == t[1]
+    return (t[1], t[0])

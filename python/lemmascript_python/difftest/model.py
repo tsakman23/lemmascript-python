@@ -53,7 +53,7 @@ from lemmascript_python.difftest.names import python_candidates
 from lemmascript_python.difftest.specs_eval import has_quantifier
 
 #: Bump when the wrapping or the synthetic module changes shape.
-FORMAT_VERSION = "4"
+FORMAT_VERSION = "5"
 PRE_PREFIX = "lsc_pre_"
 _VERIFY = re.compile(r"^\s*#@\s*verify\b")
 
@@ -155,14 +155,28 @@ def pre_eligible(c: FnContract) -> bool:
     return all(supported(k, types) for _, k in c.params) and not requires_quantified(c)
 
 
+def _source_annotations(source: str) -> dict[str, dict[str, str]]:
+    """Function name → parameter name → its annotation as written. A kind is
+    not always valid source: an inline ``Literal[...]`` is reported under a
+    made-up name (``Literal_fast_slow``)."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return {}
+    return {f.name: {a.arg: ast.unparse(a.annotation) for a in f.args.args if a.annotation is not None}
+            for f in tree.body if isinstance(f, ast.FunctionDef)}
+
+
 def pre_source(source: str, cons: Mapping[str, FnContract]) -> str:
     """The original source plus one ``lsc_pre_<f>`` per eligible function."""
     verify_mode = any(_VERIFY.match(line) for line in source.splitlines())
+    written = _source_annotations(source)
     parts = [source.rstrip("\n"), ""]
     for c in cons.values():
         if not pre_eligible(c):
             continue
-        params = ", ".join(f"{n}: {k}" for n, k in c.params)
+        ann = written.get(c.name, {})
+        params = ", ".join(f"{n}: {ann.get(n, k)}" for n, k in c.params)
         # bool(...): a spec may be truthy rather than bool (`requires x` on an
         # int, `x ==> y` as `not x or y`), which body code cannot lower as is.
         body = " and ".join(f"bool({r})" for r in c.requires) or "True"
