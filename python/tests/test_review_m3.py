@@ -230,3 +230,30 @@ def test_loop_rebind_reproducer_no_longer_verifies(tmp_path: Path) -> None:
         "                n = n + 1\n    return n\n")
     ok, out = check(src, tmp_path)
     assert not ok and "reassigned inside a loop over it" in out, out
+
+
+# 3. CPython compiles the whole file before running it; whatever its compiler refuses (beyond the
+# parser) is rejected with Python's own message and location, never translated.
+ENUM = "from enum import Enum\n\n\nclass Color(Enum):\n    RED = 1\n    BLUE = 2\n\n\n"  # 8 lines
+
+
+@pytest.mark.parametrize(("src", "message", "line"), [
+    (ENUM + "def f(c: Color) -> int:\n    match c:\n        case _:\n            return 0\n"
+     "        case Color.RED:\n            return 1\n", "wildcard makes remaining patterns unreachable", 11),
+    ("def f(a: int, a: int) -> int:\n    return a\n", "duplicate argument 'a' in function definition", 1),
+    ("def f(a: int) -> int:\n    return a\n\n\nbreak\n", "'break' outside loop", 5),
+])
+def test_what_cpython_refuses_to_compile_is_rejected(src: str, message: str, line: int) -> None:
+    rejects(src, "Python refuses to compile this file: " + message, line)
+
+
+def test_a_wildcard_case_must_be_last_also_without_the_compile_check() -> None:
+    # Defence in depth: the match lowering checks it too (it would otherwise reorder the cases).
+    from lemmascript_python import extract as ex
+    real = ex._compile_check
+    ex._compile_check = lambda source, filename: None  # type: ignore[assignment]
+    try:
+        rejects(ENUM + "def f(c: Color) -> int:\n    match c:\n        case _:\n            return 0\n"
+                "        case Color.RED:\n            return 1\n", "'case _' must be the last case", 11)
+    finally:
+        ex._compile_check = real  # type: ignore[assignment]

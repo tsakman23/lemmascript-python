@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import builtins
+import warnings
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -60,6 +61,19 @@ def _is_docstring(s: ast.stmt) -> bool:
     return isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str)
 
 
+def _compile_check(source: str, filename: str) -> None:
+    """CPython compiles the whole file before running any of it, and its compiler refuses more than
+    the parser does (a ``case _`` before other cases, duplicate parameter names, ``break`` outside a
+    loop). Such a file never runs, so it is rejected with Python's own message and location."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            compile(source, filename, "exec", dont_inherit=True)
+    except SyntaxError as e:
+        raise UnsupportedError(f"Python refuses to compile this file: {e.msg}", e.lineno or 1,
+                               max((e.offset or 1) - 1, 0)) from None
+
+
 def _is_main_guard(s: ast.stmt) -> bool:
     if not isinstance(s, ast.If) or s.orelse:
         return False
@@ -74,6 +88,7 @@ class _Module:
         self.source = source
         self.filename = filename
         self.tree = ast.parse(source, filename)
+        _compile_check(source, filename)
         self.annotations = collect(source)
         self.types = TypeTable()
         #: Names bound by imports (verified code may call `replace`; nothing may rebind them).

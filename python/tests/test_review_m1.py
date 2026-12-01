@@ -56,13 +56,19 @@ def test_plain_typing_imports_are_fine() -> None:
     "    g = lambda x: -1\n",
     "    abs = print\n",
     "    import typing\n",
-    "    global g\n",
     "    for g in [1]:\n        pass\n",
 ])
 def test_main_block_cannot_rebind_names(body: str) -> None:
     src = ("def g(x: int) -> int:\n    return 1\n\ndef f(x: int) -> int:\n    return g(x)\n\n"
            "if __name__ == '__main__':\n" + body)
     rejects(src, "the '__main__' block may not bind", 8)
+
+
+def test_main_block_global_is_rejected() -> None:
+    # CPython itself refuses `global g` after `def g` (see test_review_m3.py, finding 3).
+    src = ("def g(x: int) -> int:\n    return 1\n\ndef f(x: int) -> int:\n    return g(x)\n\n"
+           "if __name__ == '__main__':\n    global g\n")
+    rejects(src, "name 'g' is assigned to before global declaration", 8)
 
 
 def test_main_block_may_call_and_print() -> None:

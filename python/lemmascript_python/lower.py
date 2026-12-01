@@ -730,6 +730,10 @@ class FunctionLowerer:
             if isinstance(pat, ast.MatchAs) and pat.pattern is None:
                 if pat.name is not None:
                     raise _err(f"a capture pattern ('case {pat.name}:') is not supported; use 'case _:'", pat)
+                if i + 1 < len(s.cases):
+                    # CPython refuses to compile this (the remaining cases are unreachable); the switch
+                    # would instead try them first.
+                    raise _err("'case _' must be the last case (it makes the remaining cases unreachable)", pat)
                 default = self.nested(c.body, pat.lineno, nxt, c.body[-1].end_lineno or pat.lineno)
                 exhaustive = True
                 continue

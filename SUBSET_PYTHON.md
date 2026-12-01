@@ -25,7 +25,7 @@ The function body is plain Python that runs unchanged. The `#@` lines are commen
 
 - **Static types everywhere.** Every parameter, return and local has a static type, so each construct has exactly one meaning.
 - **Python's meaning, not JavaScript's.** Each construct lowers to IR that means exactly what the Python means. Where the engine's defaults are JavaScript's, the frontend says so explicitly; for example, `%` lowers to floored modulo and `if n:` becomes `n != 0`.
-- **No approximations.** Anything outside the subset is rejected with a `file:line` error, never approximated.
+- **No approximations.** Anything outside the subset is rejected with a `file:line` error, never approximated. So is a file CPython itself refuses to compile (a `case _` before other cases, a repeated parameter name), with Python's own message.
 
 A differential harness backs this up. It runs the original Python against the compiled Dafny model on generated inputs (see [python/README.md](python/README.md)).
 
@@ -93,7 +93,7 @@ A differential harness backs this up. It runs the original Python against the co
 | `break`, `continue` | same | ✅ |
 | recursion with `#@ decreases` | same | ✅ |
 | list comprehensions (one `for`, optional `if`), `all`/`any`, `len`, `min`/`max` of a list | `.map`, `.filter`, `.every`, `.some` | ✅ (`sum`: later) |
-| `match` on an enum, a `Literal` type or a union of dataclasses: value patterns (`Color.RED`, `"a"`), class patterns whose sub-patterns are capture names or `_` (`Circle(r=r)`, `Rect(w, _)`), `\|`, and `case _` | `switch` on a discriminant | ✅ |
+| `match` on an enum, a `Literal` type or a union of dataclasses: value patterns (`Color.RED`, `"a"`), class patterns whose sub-patterns are capture names or `_` (`Circle(r=r)`, `Rect(w, _)`), `\|`, and a final `case _` | `switch` on a discriminant | ✅ |
 | `xs.pop()` as `x = xs.pop()` or a statement: a checked read of `xs[len(xs) - 1]` (so Python's `IndexError` on `[]` must be proven impossible, and the value has exactly the element type, also an optional one), then `xs = xs[:len(xs) - 1]` | `xs.pop()!` | ✅ |
 | imports across modules, `#@ extern` | cross-file calls, `//@ extern` | 🚧 M5 |
 | `try`/`except`, `with`, `global`/`nonlocal`, nested functions, classes with methods, generators, `async`, `lambda` outside builtins, default/keyword/`*args` parameters | — | ❌ |
