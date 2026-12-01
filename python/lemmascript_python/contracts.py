@@ -7,17 +7,21 @@ and compared against the Dafny model's reading of the same contract.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from lemmascript_python import specs
 from lemmascript_python.extract import _Module
+from lemmascript_python.pytypes import PyType, TypeTable
 
 
 @dataclass(frozen=True)
 class FnContract:
     name: str
-    #: (name, kind); kind is "int", "bool", or "list[<kind>]" (e.g. "list[list[int]]")
+    #: (name, kind). A kind is Python annotation text: "int", "bool", "list[<kind>]",
+    #: "tuple[<kind>, ...]" (fixed arity), "Optional[<kind>]", or a user type name ("Point",
+    #: "Color", "Shape", "Mode") described in ``decls``.
     params: list[tuple[str, str]]
     returns: str
     requires: list[str]  # executable Python expressions over the params
@@ -31,6 +35,44 @@ class FnContract:
     #: included in ``requires_src`` too.
     requires_src: tuple[tuple[str, int], ...] = ()
     ensures_src: tuple[tuple[str, int], ...] = ()
+    #: Every user type reachable from ``params`` / ``returns``, by name:
+    #:
+    #: * record: ``{"kind": "record", "style": "dataclass" | "namedtuple" | "typeddict",
+    #:   "fields": [[name, kind], ...]}`` (fields in declaration order);
+    #: * enum: ``{"kind": "enum", "members": ["RED", ...]}`` (member names);
+    #: * ``Literal`` alias: ``{"kind": "literal", "values": ["a", "b"]}`` (an inline
+    #:   ``Literal[...]`` gets a made-up name, ``Literal_a_b``);
+    #: * union of frozen dataclasses: ``{"kind": "union", "variants": ["Circle", "Square"]}``,
+    #:   each variant also present as a record decl.
+    decls: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+
+def describe(types: TypeTable, roots: list[PyType]) -> dict[str, dict[str, Any]]:
+    """The ``decls`` entries for every user type reachable from ``roots``."""
+    out: dict[str, dict[str, Any]] = {}
+    todo = list(roots)
+    while todo:
+        t = todo.pop()
+        todo.extend(t.elems)
+        if t.elem is not None:
+            todo.append(t.elem)
+        name = t.union if t.kind == "variant" else t.name
+        if not name or name in out:
+            continue
+        decl = types.get(name)
+        if decl is None:
+            continue
+        if decl.kind == "record":
+            out[name] = {"kind": "record", "style": decl.style, "fields": [[f, str(ft)] for f, ft in decl.fields]}
+            todo.extend(ft for _, ft in decl.fields)
+        elif decl.kind == "enum":
+            out[name] = {"kind": "enum", "members": list(decl.members)}
+        elif decl.kind == "literal":
+            out[name] = {"kind": "literal", "values": list(decl.members)}
+        else:
+            out[name] = {"kind": "union", "variants": list(decl.variants)}
+            todo.extend(PyType("record", name=v) for v in decl.variants)
+    return dict(sorted(out.items()))
 
 
 def load(path: str | Path) -> dict[str, FnContract]:
@@ -71,6 +113,7 @@ def load_source(source: str, filename: str = "<string>") -> dict[str, FnContract
                 unevaluable = True
             (req if a.keyword == "requires" else ens).append(specs.to_python(tree))
             (req_src if a.keyword == "requires" else ens_src).append((a.text, a.line))
+        decls = describe(mod.types, [t for _, t in sig.params] + [sig.returns])
         out[node.name] = FnContract(node.name, [(n, str(t)) for n, t in sig.params], str(sig.returns),
-                                    req, ens, unevaluable, tuple(req_src), tuple(ens_src))
+                                    req, ens, unevaluable, tuple(req_src), tuple(ens_src), decls)
     return out
