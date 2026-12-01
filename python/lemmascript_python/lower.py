@@ -515,8 +515,10 @@ class FunctionLowerer:
         if isinstance(s, ast.Raise):
             return [{"kind": "throw", "line": line}]
         if isinstance(s, ast.Assert):
-            return [{"kind": "if", "cond": unop("!", self.cond(s.test)), "then": [{"kind": "throw", "line": line}],
-                     "else": [], "line": line}]
+            out = [{"kind": "if", "cond": unop("!", self.cond(s.test)), "then": [{"kind": "throw", "line": line}],
+                    "else": [], "line": line}]
+            self.frames[-1].narrow.update(self.facts(s.test, True))  # past the assert, its test held
+            return out
         if isinstance(s, ast.Expr):
             return [self.expr_stmt(s)]
         if isinstance(s, ast.While):

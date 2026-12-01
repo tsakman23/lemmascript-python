@@ -557,3 +557,8 @@ def test_a_name_captured_in_several_cases_is_bound_once() -> None:
            "        case Bx(h=h):\n            return h + 1\n")
     sw = fn(src)["body"][0]
     assert [c["body"][0]["mutable"] for c in sw["cases"]] == [False, False]
+
+
+def test_assert_narrows_the_rest_of_the_block() -> None:
+    f = fn(OPT + "def f(x: Optional[int]) -> int:\n    assert x is not None\n    return x + 1\n")
+    assert ret(f["body"][1]) == B("+", V("x"), N(1))

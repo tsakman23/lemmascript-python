@@ -116,7 +116,7 @@ A **union** `Shape = Circle | Square` (also `Union[...]`, `TypeAlias`, or PEP 69
 
 - the branches of `if`/`elif`/`else`, `while` bodies, and conditional expressions;
 - the later operands of `and` (after a true test) and `or` (after a false one), and the conclusion of `==>` in specs;
-- the rest of a block after an early exit (`if x is None: return …`);
+- the rest of a block after an early exit (`if x is None: return …`) or an `assert`;
 - a `match` case on the subject. In the `else` of `isinstance`, a union narrows only when a single arm remains.
 
 A narrowing ends where Python could see a different value. That is any assignment to the variable, also in a nested block, and any loop that assigns it (the narrowing does not hold at the top of the next iteration). The engine checks every unwrap independently, as a destructor or `Option` precondition.
