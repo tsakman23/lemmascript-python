@@ -852,7 +852,7 @@ def test_pre_source_keeps_the_source_annotations() -> None:
            '    return 1\n')
     c = contract("speed", [("m", "Literal_fast_slow"), ("k", "Optional[int]")], "int", ("k is None or k > 0",))
     lit = {"Literal_fast_slow": {"kind": "literal", "values": ["fast", "slow"]}}
-    c = _WithDecls(**{**{f.name: getattr(c, f.name) for f in dataclasses.fields(c)}, "decls": lit})
+    c = dataclasses.replace(c, decls=lit)
     out = model.pre_source(src, {"speed": c})
     assert "def lsc_pre_speed(m: Literal['fast', 'slow'], k: Optional[int]) -> bool:" in out, out
 
@@ -1405,7 +1405,8 @@ def test_m3_precondition_agreement_through_dafny(m3_model: Any) -> None:
 # --- M3 kinds end to end --------------------------------------------------------------------
 #
 # `m3_ok.py` has a faithful generated model; `m3_bad.dfy` breaks each function
-# of `m3_bad.py` in one way. Both declare the same types:
+# of `m3_bad.py` in one way. Both declare these types, which the frontend must
+# report in `FnContract.decls`:
 
 M3_FIXTURE_DECLS: dict[str, dict[str, Any]] = {
     "Point": {"kind": "record", "style": "dataclass", "fields": [["x", "int"], ["y", "int"]]},
@@ -1420,38 +1421,8 @@ M3_FIXTURE_DECLS: dict[str, dict[str, Any]] = {
              "fields": [["start", "Point"], ["hops", "list[Point]"], ["end", "Optional[Point]"]]},
     "Literal_on_off": {"kind": "literal", "values": ["on", "off"]},  # an inline Literal
 }
-NEEDS_DECLS = "needs M3 frontend: FnContract.decls"
-
-
-def frontend_reports_decls() -> bool:
-    return any(f.name == "decls" for f in dataclasses.fields(FnContract))
-
-
-@dataclasses.dataclass(frozen=True)
-class _WithDecls(FnContract):
-    decls: dict[str, dict[str, Any]] = dataclasses.field(default_factory=dict)
-
-
-def supply_decls(monkeypatch: pytest.MonkeyPatch, decls: dict[str, dict[str, Any]]) -> None:
-    """Give contracts the fixture's declarations while the frontend reports
-    none (a no-op once it does: its own decls are then what is tested)."""
-    real = contracts.load
-
-    def load(p: str | Path) -> dict[str, FnContract]:
-        out: dict[str, FnContract] = {}
-        for n, c in real(p).items():
-            if not kinds.contract_decls(c):
-                fields = {f.name: getattr(c, f.name) for f in dataclasses.fields(c)}
-                c = _WithDecls(**{**fields, "decls": decls})
-            out[n] = c
-        return out
-
-    monkeypatch.setattr(contracts, "load", load)
-
-
 @needs_dafny
-def test_m3_fixture_passes(cache: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    supply_decls(monkeypatch, M3_FIXTURE_DECLS)
+def test_m3_fixture_passes(cache: Path) -> None:
     verdicts = check(FIXTURES / "m3_ok.py", cache)
     assert len(verdicts) == 20
     for v in verdicts.values():
@@ -1496,8 +1467,7 @@ M3_BAD: dict[str, Callable[[dict[str, Any]], bool]] = {
 
 
 @needs_dafny
-def test_m3_wrong_models_are_issues(cache: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    supply_decls(monkeypatch, M3_FIXTURE_DECLS)
+def test_m3_wrong_models_are_issues(cache: Path) -> None:
     verdicts = check(FIXTURES / "m3_bad.py", cache)
     assert set(verdicts) == set(M3_BAD)
     for name, expected in M3_BAD.items():
@@ -1508,8 +1478,7 @@ def test_m3_wrong_models_are_issues(cache: Path, monkeypatch: pytest.MonkeyPatch
 
 
 @needs_dafny
-def test_m3_mutating_a_list_inside_a_record_is_an_issue(cache: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    supply_decls(monkeypatch, M3_FIXTURE_DECLS)
+def test_m3_mutating_a_list_inside_a_record_is_an_issue(cache: Path) -> None:
 
     def last_stop(p: Any) -> Any:
         if p.end is not None:
@@ -1529,24 +1498,28 @@ def test_m3_mutating_a_list_inside_a_record_is_an_issue(cache: Path, monkeypatch
 
 
 @needs_dafny
-def test_m3_precondition_agreement_on_records(cache: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_m3_precondition_agreement_on_records(cache: Path) -> None:
     # relabel requires a non-empty `items`; a Dafny reading that ignores the
     # TypedDict's list must be caught on the empty one.
-    supply_decls(monkeypatch, M3_FIXTURE_DECLS)
     v = check(FIXTURES / "m3_ok.py", cache, dafny_pre_overrides={"relabel": lambda b, c: True})["relabel"]
     assert v.status == "ISSUE" and v.kind == "precondition disagreement", v.describe()
     assert v.counterexample is not None and v.counterexample["b"]["items"] == []
 
 
 @needs_dafny
-def test_m3_without_decls_is_not_checked_with_reason(cache: Path) -> None:
-    if frontend_reports_decls():
-        pytest.skip("the frontend reports decls")
-    v = check(FIXTURES / "m3_ok.py", cache)["swap"]
+def test_m3_without_decls_is_not_checked_with_reason(cache: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    real = contracts.load
+
+    def load(p: str | Path) -> dict[str, FnContract]:
+        return {n: dataclasses.replace(c, decls={}) for n, c in real(p).items()}
+
+    monkeypatch.setattr(contracts, "load", load)
+    verdicts = check(FIXTURES / "m3_ok.py", cache)
+    v = verdicts["swap"]
     assert v.status == "NOT CHECKED" and "no declaration for type 'Point'" in v.detail, v.describe()
+    assert verdicts["minmax"].status == "PASSED", verdicts["minmax"].describe()  # no user types
 
 
-@pytest.mark.xfail(not frontend_reports_decls(), reason=NEEDS_DECLS, strict=False)
 def test_m3_frontend_reports_decls() -> None:
     cons = contracts.load(FIXTURES / "m3_ok.py")
     decls = kinds.contract_decls(cons["hop_count"])
@@ -1560,15 +1533,6 @@ def test_m3_frontend_reports_decls() -> None:
         decls = kinds.contract_decls(cons[fn])
         for name in names:
             assert decls.get(name) == M3_FIXTURE_DECLS[name], (fn, name)
-
-
-@needs_dafny
-@pytest.mark.xfail(not frontend_reports_decls(), reason=NEEDS_DECLS, strict=False)
-def test_m3_fixtures_end_to_end_with_frontend_decls(cache: Path) -> None:
-    for v in check(FIXTURES / "m3_ok.py", cache).values():
-        assert v.status == "PASSED", v.describe()
-    bad = check(FIXTURES / "m3_bad.py", cache)
-    assert {n for n, v in bad.items() if v.status == "ISSUE"} == set(M3_BAD)
 
 
 @needs_dafny
@@ -1603,7 +1567,6 @@ def test_m3_recursive_records_with_postponed_annotations(tmp_path: Path, cache: 
 
 
 @needs_dafny
-@pytest.mark.xfail(not frontend_reports_decls(), reason=NEEDS_DECLS, strict=False)
 def test_m3_model_without_the_datatype_is_not_checked(tmp_path: Path, cache: Path) -> None:
     # A model whose datatypes do not match the declarations cannot be compared:
     # NOT CHECKED with the reason, never a pass.
