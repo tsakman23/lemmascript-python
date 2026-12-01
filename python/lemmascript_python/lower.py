@@ -186,8 +186,6 @@ class FunctionLowerer:
         #: a list index over them needs no from-the-end reading.
         self.nat_names: set[str] = set()
         self.nonneg_counters: set[str] = set()
-        #: The one `xs.pop()` call allowed right now (the right side of `x = xs.pop()`, or a statement).
-        self.pop_node: ast.AST | None = None
         self.functions = functions
         self.verify_mode = verify_mode
         self.binding_counts = binding_counts
@@ -494,13 +492,13 @@ class FunctionLowerer:
                 return self.unpack(t, s.value, s)
             if not isinstance(t, ast.Name):
                 raise _err("only assignment to a single name is supported yet", s)
-            return [self.bind(t.id, None, s.value, s)]
+            return self.bind(t.id, None, s.value, s)
         if isinstance(s, ast.AnnAssign):
             if not isinstance(s.target, ast.Name):
                 raise _err("only assignment to a single name is supported yet", s)
             if s.value is None:
                 raise _err(f"'{s.target.id}' needs an initial value", s)
-            return [self.bind(s.target.id, self.annotation(s.annotation), s.value, s)]
+            return self.bind(s.target.id, self.annotation(s.annotation), s.value, s)
         if isinstance(s, ast.AugAssign):
             return [self.aug_assign(s)]
         if isinstance(s, ast.If):
@@ -520,7 +518,7 @@ class FunctionLowerer:
             self.frames[-1].narrow.update(self.facts(s.test, True))  # past the assert, its test held
             return out
         if isinstance(s, ast.Expr):
-            return [self.expr_stmt(s)]
+            return self.expr_stmt(s)
         if isinstance(s, ast.While):
             return [self.while_(s, boundary)]
         if isinstance(s, ast.For):
@@ -580,15 +578,17 @@ class FunctionLowerer:
         self.expect(ty, want, s.value, f"'{self.sig.name}' returns")
         return {"kind": "return", "value": value, "line": s.lineno}
 
-    def bind(self, name: str, annotated: PyType | None, value_node: ast.expr, s: ast.stmt) -> Raw:
+    def bind(self, name: str, annotated: PyType | None, value_node: ast.expr, s: ast.stmt) -> list[Raw]:
         self.check_bindable(name, s)
         existing = self.lookup(name)
-        self.pop_node = value_node if _is_pop(value_node) else None
-        try:
-            value, ty = self.expr(value_node, annotated or existing)
-        finally:
-            self.pop_node = None
-        return self.bind_value(name, annotated, value, ty, _is_fresh(value_node), value_node, s)
+        popped = self.pop_parts(value_node, s)
+        if popped is not None:
+            # `x = xs.pop()`: bind the last element, then shrink the list. (`x` cannot be `xs`
+            # itself: a list never has the type of its own elements.)
+            value, ty, shrink = popped
+            return [self.bind_value(name, annotated, value, ty, False, value_node, s), shrink]
+        value, ty = self.expr(value_node, annotated or existing)
+        return [self.bind_value(name, annotated, value, ty, _is_fresh(value_node), value_node, s)]
 
     def check_bindable(self, name: str, s: ast.AST) -> None:
         if name in self.loop_vars:
@@ -855,7 +855,7 @@ class FunctionLowerer:
         self.expect(vty, ty.elem, value_node, f"'{name}[...]' holds '{ty.elem}' and is assigned")
         return {"kind": "assign", "target": name, "value": method(var(name), "with", idx, value), "line": s.lineno}
 
-    def expr_stmt(self, s: ast.Expr) -> Raw:
+    def expr_stmt(self, s: ast.Expr) -> list[Raw]:
         c = s.value
         if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute):
             recv, meth = c.func.value, c.func.attr
@@ -868,20 +868,16 @@ class FunctionLowerer:
                 if meth in UNSUPPORTED_LIST_METHODS:
                     raise _err(f"'{meth}' is not supported yet", s)
                 if meth in MUTATING_METHODS:
-                    return self.list_mutation(recv.id, rty, meth, c, s)
-                if meth == "pop":
-                    # Python raises IndexError on an empty list, so the popped value is bound (and
-                    # dropped): `pop()!` makes the model require a non-empty list. The engine's
-                    # discarded `pop()` would instead do nothing on an empty list.
-                    self.pop_node = c
-                    try:
-                        value, ty = self.expr(c)
-                    finally:
-                        self.pop_node = None
+                    return [self.list_mutation(recv.id, rty, meth, c, s)]
+                popped = self.pop_parts(c, s)
+                if popped is not None:
+                    # Python raises IndexError on an empty list, so the popped value is still read
+                    # (into an unused local): the checked index makes the model require a non-empty list.
+                    value, ty, shrink = popped
                     name = self.fresh("_popped")
                     self.frames[-1].declared[name] = ty
-                    return {"kind": "let", "name": name, "mutable": False, **ty.typed(), "init": value,
-                            "line": s.lineno}
+                    return [{"kind": "let", "name": name, "mutable": False, **ty.typed(), "init": value,
+                             "line": s.lineno}, shrink]
         raise _err("expression statements are not supported (verified code has no side effects)", s)
 
     def list_mutation(self, name: str, ty: PyType, meth: str, c: ast.Call, s: ast.stmt) -> Raw:
@@ -1980,7 +1976,8 @@ class FunctionLowerer:
         if isinstance(f, ast.Attribute) and f.attr == "pop":
             rty = self.static_type(f.value)
             if rty is not None and rty.is_list:
-                return self.pop_call(node, f, rty)
+                # `bind` and `expr_stmt` lower the two supported forms before getting here.
+                raise _err("'pop()' is supported only as 'x = xs.pop()' or as a statement 'xs.pop()'", node)
         if node.keywords:
             raise _err("keyword arguments are not supported", node)
         if any(isinstance(a, ast.Starred) for a in node.args):
@@ -2066,11 +2063,19 @@ class FunctionLowerer:
             return {"kind": "call", "fn": var(name), "args": [a for a, _ in args]}, ANY
         raise _err(f"unknown function '{name}'", node)
 
-    def pop_call(self, node: ast.Call, f: ast.Attribute, rty: PyType) -> Typed:
-        """``xs.pop()``: removes and returns the last element. Python raises IndexError on an empty
-        list, so the model is the engine's asserted ``pop()!`` (it requires a non-empty list)."""
-        if node is not self.pop_node:
-            raise _err("'pop()' is supported only as 'x = xs.pop()' or as a statement 'xs.pop()'", node)
+    def pop_parts(self, node: ast.expr, s: ast.stmt) -> tuple[Raw, PyType, Raw] | None:
+        """``xs.pop()`` on a list: removes and returns the last element, or raises IndexError on an
+        empty list. Modelled exactly as an ordinary checked read ``xs[len(xs) - 1]`` (so the model
+        requires a non-empty list, and the value has exactly the element type, also an optional one)
+        followed by ``xs = xs[:len(xs) - 1]``. Returns (read, element type, shrink), or None when
+        ``node`` is not a ``pop`` call on a list."""
+        if not (isinstance(node, ast.Call) and _is_pop(node)):
+            return None
+        f = node.func
+        assert isinstance(f, ast.Attribute)
+        rty = self.static_type(f.value)
+        if rty is None or not rty.is_list:
+            return None
         if node.args or node.keywords:
             raise _err("'pop(i)' is not supported yet; only 'pop()' (the last element)", node)
         if not isinstance(f.value, ast.Name):
@@ -2079,7 +2084,11 @@ class FunctionLowerer:
         self.no_ghost(name, node)
         self.mutate(name, node)
         assert rty.elem is not None
-        return {"kind": "nonNull", "expr": method(var(name), "pop")}, rty.elem
+        last = binop("-", length(var(name)), num(1))
+        read = {"kind": "index", "obj": var(name), "idx": last}
+        shrink = {"kind": "assign", "target": name, "value": method(var(name), "slice", num(0), copy.deepcopy(last)),
+                  "line": s.lineno}
+        return read, rty.elem, shrink
 
     def user_call(self, sig: Signature, node: ast.Call) -> Typed:
         if self.verify_mode and not sig.verified:

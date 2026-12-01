@@ -94,7 +94,7 @@ A differential harness backs this up. It runs the original Python against the co
 | recursion with `#@ decreases` | same | ✅ |
 | list comprehensions (one `for`, optional `if`), `all`/`any`, `len`, `min`/`max` of a list | `.map`, `.filter`, `.every`, `.some` | ✅ (`sum`: later) |
 | `match` on an enum, a `Literal` type or a union of dataclasses: value patterns (`Color.RED`, `"a"`), class patterns whose sub-patterns are capture names or `_` (`Circle(r=r)`, `Rect(w, _)`), `\|`, and `case _` | `switch` on a discriminant | ✅ |
-| `xs.pop()` as `x = xs.pop()` or a statement; Python's `IndexError` on `[]` must be proven impossible | `xs.pop()!` | ✅ |
+| `xs.pop()` as `x = xs.pop()` or a statement: a checked read of `xs[len(xs) - 1]` (so Python's `IndexError` on `[]` must be proven impossible, and the value has exactly the element type, also an optional one), then `xs = xs[:len(xs) - 1]` | `xs.pop()!` | ✅ |
 | imports across modules, `#@ extern` | cross-file calls, `//@ extern` | 🚧 M5 |
 | `try`/`except`, `with`, `global`/`nonlocal`, nested functions, classes with methods, generators, `async`, `lambda` outside builtins, default/keyword/`*args` parameters | — | ❌ |
 

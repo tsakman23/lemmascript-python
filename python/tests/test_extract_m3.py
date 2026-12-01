@@ -359,12 +359,16 @@ def _walk(x: Any) -> list[dict[str, Any]]:
 
 def test_pop_into_a_name_and_as_a_statement_require_a_non_empty_list() -> None:
     f = fn("def f(xs: list[int]) -> int:\n    ys = list(xs)\n    v = ys.pop()\n    ys.pop()\n    return v\n")
-    popped = {"kind": "nonNull", "expr": {"kind": "call", "fn": F(V("ys"), "pop"), "args": []}}
+    last = {"kind": "binop", "op": "-", "left": F(V("ys"), "length"), "right": {"kind": "num", "value": 1}}
+    popped = {"kind": "index", "obj": V("ys"), "idx": last}  # a checked read: the list must be non-empty
+    shrink = {"kind": "call", "fn": F(V("ys"), "slice"), "args": [{"kind": "num", "value": 0}, last]}
     assert f["body"][0]["mutable"] is True
     assert f["body"][1]["init"] == popped
-    # Never the engine's discarded form, which would do nothing on an empty list.
-    assert f["body"][2] == {"kind": "let", "name": "_popped", "mutable": False, "tsType": "int", "type": INT,
+    assert f["body"][2] == {"kind": "assign", "target": "ys", "value": shrink, "line": 3}
+    # A statement still reads the element (never the engine's `pop()`, which does nothing on an empty list).
+    assert f["body"][3] == {"kind": "let", "name": "_popped", "mutable": False, "tsType": "int", "type": INT,
                             "init": popped, "line": 4}
+    assert f["body"][4] == {"kind": "assign", "target": "ys", "value": shrink, "line": 4}
 
 
 # ── rejections ───────────────────────────────────────────────────────
