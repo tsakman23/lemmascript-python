@@ -273,3 +273,35 @@ def test_tuple_expected_type_stays_out_of_conditions(tmp_path: Path) -> None:
     assert ok, out
     dfy = (tmp_path / "t.dfy.gen").read_text()
     assert "([3, 4] == xs)" in dfy and "(x in [3, 4])" in dfy, dfy
+
+
+# 6. Literal values, enum members and union arms become Dafny constructors, so they may not take a
+# name the engine's model already defines (the preamble's `Option` has `None` and `Some`).
+@pytest.mark.parametrize(("src", "message", "line"), [
+    ('from typing import Literal\n\nMode = Literal["None", "Some"]\n\n\ndef f(m: Mode) -> bool:\n    return True\n',
+     "Literal value 'None' is reserved by the LemmaScript engine", 3),
+    ('from typing import Literal\n\nMode = Literal["a", "Some"]\n\n\ndef f(m: Mode) -> bool:\n    return True\n',
+     "Literal value 'Some' is reserved by the LemmaScript engine", 3),
+    ('from typing import Literal\n\n\ndef f(m: Literal["Option", "b"]) -> bool:\n    return True\n',
+     "Literal value 'Option' is reserved by the LemmaScript engine", 4),
+    ('from typing import Literal\n\nMode = Literal["FloorDiv"]\n\n\ndef f(m: Mode) -> bool:\n    return True\n',
+     "Literal value 'FloorDiv' is reserved by the LemmaScript engine", 3),
+    ("from enum import Enum\n\n\nclass M(Enum):\n    A = 1\n    Some = 2\n\n\ndef f(m: M) -> bool:\n    return True\n",
+     "'Some' is reserved by the LemmaScript engine", 6),
+    ("from dataclasses import dataclass\n\n\n@dataclass(frozen=True)\nclass Some:\n    x: int\n\n\n"
+     "def f(s: Some) -> bool:\n    return True\n", "'Some' is reserved by the LemmaScript engine", 5),
+])
+def test_constructor_names_reserved_by_the_engine(src: str, message: str, line: int) -> None:
+    rejects(src, message, line)
+
+
+def test_constructor_names_are_also_checked_at_module_level() -> None:
+    # Defence in depth: a reserved constructor name is rejected even if it reached the type table.
+    from lemmascript_python import pytypes
+    real = pytypes._reserved_literal_value
+    pytypes._reserved_literal_value = lambda node: None  # type: ignore[assignment]
+    try:
+        rejects('from typing import Literal\n\nMode = Literal["None", "a"]\n\n\ndef f(m: Mode) -> bool:\n'
+                "    return True\n", "'None' (a value of 'Mode') is reserved by the LemmaScript engine", 3)
+    finally:
+        pytypes._reserved_literal_value = real  # type: ignore[assignment]

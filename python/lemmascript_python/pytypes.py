@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from lemmascript_python.errors import UnsupportedError
+from lemmascript_python.reserved import RESERVED
 
 #: PyType kinds naming a declared user type.
 USER_KINDS = ("record", "enum", "literal", "union")
@@ -242,6 +243,15 @@ def _union_arms(node: ast.expr) -> list[ast.expr] | None:
     return None
 
 
+def _reserved_literal_value(node: ast.Constant) -> str | None:
+    """Why a ``Literal`` value cannot be a constructor name, if it cannot: the engine's model already
+    defines that name (the preamble's ``Option`` has the constructors ``None`` and ``Some``)."""
+    if node.value in RESERVED:
+        return (f"Literal value {node.value!r} is reserved by the LemmaScript engine: values become "
+                "constructor names, and the model already defines this one (e.g. Option's None/Some)")
+    return None
+
+
 def literal_values(node: ast.Subscript) -> list[str]:
     """The string values of ``Literal["a", "b"]`` (anything else is rejected)."""
     items = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
@@ -254,6 +264,9 @@ def literal_values(node: ast.Subscript) -> list[str]:
         if not (it.value[:1].isascii() and it.value[:1].isalpha()):
             raise _err(f"Literal value {it.value!r} is not supported: values become constructor names, so each "
                        "must start with an ASCII letter", it)
+        reserved = _reserved_literal_value(it)
+        if reserved is not None:
+            raise _err(reserved, it)
         out.append(it.value)
     return out
 

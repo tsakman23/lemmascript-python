@@ -23,7 +23,7 @@ from lemmascript_python.decls import collect as collect_types
 from lemmascript_python.decls import type_decls
 from lemmascript_python.lower import FunctionLowerer, Signature, always_exits, binding_counts
 from lemmascript_python.pytypes import TypeTable, from_annotation
-from lemmascript_python.reserved import reserved_reason
+from lemmascript_python.reserved import RESERVED, reserved_reason
 
 RAW_IR_FORMAT = "lemmascript-raw-ir"
 #: Envelope version 2: every type-bearing node carries a structured ``Ty`` (LemmaScript >= 0.6.17).
@@ -313,6 +313,11 @@ class _Module:
             names = t.members if t.kind in ("enum", "literal") else t.variants if t.kind == "union" else []
             for n in names:
                 owner.setdefault(n, t.name)
+                if n in RESERVED:
+                    # Enum members and arm classes are identifiers (check_names); Literal values are
+                    # checked where they are parsed. Repeated here for every constructor.
+                    raise UnsupportedError(f"'{n}' (a value of '{t.name}') is reserved by the LemmaScript engine: "
+                                           "it would be a constructor name the model already defines", t.line)
         for t in self.types.types.values():
             if t.kind == "record" and t.union is None and t.name in owner:
                 raise UnsupportedError(f"record '{t.name}' has the name of a constructor of '{owner[t.name]}'; "
