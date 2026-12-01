@@ -257,3 +257,19 @@ def test_a_wildcard_case_must_be_last_also_without_the_compile_check() -> None:
                 "        case Color.RED:\n            return 1\n", "'case _' must be the last case", 11)
     finally:
         ex._compile_check = real  # type: ignore[assignment]
+
+
+# 5. An expected tuple type describes the value being built: it reaches the branches of a conditional,
+# not its condition, nor an operand of `==` / `in` (where `[3, 4]` stays a list).
+@needs_dafny
+def test_tuple_expected_type_stays_out_of_conditions(tmp_path: Path) -> None:
+    src = ("def f(xs: list[int]) -> tuple[int, int]:\n    #@ ensures xs == [3, 4] ==> result == (1, 2)\n"
+           "    t: tuple[int, int] = (1, 2) if [3, 4] == xs else (5, 6)\n    return t\n\n\n"
+           "def g(xs: list[int]) -> tuple[int, int]:\n    #@ ensures result == (len(xs), 2) or result == (5, 6)\n"
+           "    return (len(xs), 2) if [3, 4] == xs else (5, 6)\n\n\n"
+           "def h(x: int) -> tuple[int, int]:\n    #@ ensures (x == 3) == (result == (1, 2))\n"
+           "    return (1, 2) if x in [3, 4] and x != 4 else (5, 6)\n")
+    ok, out = check(src, tmp_path)
+    assert ok, out
+    dfy = (tmp_path / "t.dfy.gen").read_text()
+    assert "([3, 4] == xs)" in dfy and "(x in [3, 4])" in dfy, dfy

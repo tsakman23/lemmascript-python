@@ -1315,7 +1315,21 @@ function resolveConstEnumMember(obj: RawExpr, name: string, ctx: Ctx): TExpr | u
   return resolveExpr({ kind: "num", value: member.value }, ctx);
 }
 
+/** HOOK(external-frontend): see threadsTuple — whether the expected type is a tuple (or an optional one). */
+function expectsTuple(ctx: Ctx): boolean {
+  const rt = (ctx.returnTy.kind === "optional" || ctx.returnTy.kind === "nullish") ? ctx.returnTy.inner : ctx.returnTy;
+  return rt.kind === "tuple";
+}
+
 function resolveExpr(e: RawExpr, ctx: Ctx): TExpr {
+  // HOOK(external-frontend): threadsTuple — an expected tuple type describes the value being
+  // built, so it reaches only the expressions that produce that value: an array literal (which it
+  // turns into a tuple) and a conditional's branches. Everything else (an operand of `==` or `in`,
+  // a call and its receiver, an index, a field read) is resolved without it, so a `[3, 4]` there
+  // stays an array; positions with their own slot type (tuple arguments, fields) set it again.
+  if (expectsTuple(ctx) && e.kind !== "arrayLiteral" && e.kind !== "conditional") {
+    ctx = { ...ctx, returnTy: { kind: "unknown" } };
+  }
   const expr = resolveExprInner(e, ctx);
   const out = { ...expr, ty: numericValueType(expr.ty, ctx.typeDecls) };
   if ("freshClone" in e && e.freshClone && (out.kind === "var" || out.kind === "field" || out.kind === "index" || out.kind === "call")) {
@@ -1977,7 +1991,8 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
     }
 
     case "conditional": {
-      const cond = resolveExpr(e.cond, ctx);
+      // HOOK(external-frontend): see threadsTuple — the condition is not the value being built.
+      const cond = resolveExpr(e.cond, expectsTuple(ctx) ? { ...ctx, returnTy: { kind: "unknown" } } : ctx);
 
       // Type narrowing for the then/else branches. Following TS, we narrow
       // simple vars and any pure access path (`a.b.c.d`) — but not expressions

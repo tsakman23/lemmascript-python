@@ -347,6 +347,46 @@ test("a homogeneous structured tuple Ty stays a tuple: lets, assignments, argume
   });
 });
 
+test("an expected tuple type reaches a conditional's branches, not its condition or operands", () => {
+  // `t: tuple[int, int] = (1, 2) if [3, 4] == xs else (5, 6)` and
+  // `return (1, 2) if 3 in [3, 4] else (5, 6)`: the `[3, 4]` stays a sequence.
+  const pair = { kind: "tuple", elems: [INT, INT] };
+  const ints = { kind: "array", elem: INT };
+  const V = (name: string) => ({ kind: "var", name });
+  const N = (value: number) => ({ kind: "num", value });
+  const lit = (a: number, b: number) => ({ kind: "arrayLiteral", elems: [N(a), N(b)] });
+  const pick = (cond: unknown) => ({ kind: "conditional", cond, then: lit(1, 2), else: lit(5, 6) });
+  const fn = (name: string, line: number, body: unknown[]) => ({
+    name, exported: true, typeParams: [], params: [{ name: "xs", tsType: "int[]", type: ints }],
+    tsParams: [{ kind: "simple", binds: ["xs"] }], returnType: "[int, int]", returnTy: pair, requires: [],
+    ensures: [], contract: [], decreases: null, pure: false, autohavoc: false, typeAnnotations: [], line, body,
+  });
+  const mod = {
+    file: "conds.py", externs: [], constants: [], classes: [], typeDecls: [],
+    functions: [
+      fn("f", 1, [
+        { kind: "let", name: "t", mutable: false, tsType: "[int, int]", type: pair, line: 2,
+          init: pick({ kind: "binop", op: "===", left: lit(3, 4), right: V("xs") }) },
+        { kind: "return", line: 3, value: V("t") },
+      ]),
+      fn("g", 4, [
+        { kind: "return", line: 5,
+          value: pick({ kind: "call", fn: { kind: "field", obj: lit(3, 4), field: "includes" }, args: [N(3)] }) },
+      ]),
+    ],
+  };
+  withDir(dir => {
+    writeFileSync(join(dir, "conds.rawir.json"), JSON.stringify(envelope(mod)));
+    const r = lsc(["gen", "--backend=dafny", "conds.rawir.json"], dir);
+    assert.equal(r.status, 0, r.stderr);
+    const got = readFileSync(join(dir, "conds.dfy.gen"), "utf8");
+    assert.match(got, /\(\[3, 4\] == xs\)/);
+    assert.match(got, /\(3 in \[3, 4\]\)/);
+    assert.match(got, /then \(1, 2\) else \(5, 6\)/);
+    assert.doesNotMatch(got, /\(3, 4\)/);
+  });
+});
+
 test("a let initialised with None is declared with its Option type", () => {
   // Without it Dafny cannot type `best.value.key` before `best` is next assigned.
   withDir(dir => {
