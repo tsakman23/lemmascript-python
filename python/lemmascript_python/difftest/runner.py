@@ -30,12 +30,15 @@ NOT CHECKED. Any failed check is an ISSUE with Hypothesis' shrunk input.
 """
 from __future__ import annotations
 
+import _weakrefset
 import copy
+import gc
 import hashlib
 import importlib.util
 import signal
 import sys
 import threading
+import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -147,6 +150,31 @@ class _Timeout(BaseException):
     """Raised by SIGALRM; a BaseException so user code's `except Exception` can't eat it."""
 
 
+def _raise_would_be_lost(frame: FrameType | None) -> bool:
+    """True when the alarm interrupted a gc callback, a finaliser, a weakref
+    callback or the unraisable hook.
+
+    An exception raised there never reaches the code under test: Python
+    reports it through ``sys.unraisablehook`` (which pytest turns into a test
+    failure) and carries on. The repeating alarm fires again shortly, back in
+    ordinary code. (The verified subset has no finalisers or weakrefs of its
+    own; these come from Hypothesis, pytest and the standard library.)
+    """
+    callbacks = {cb.__code__ for cb in gc.callbacks if hasattr(cb, "__code__")}
+    while frame is not None:
+        code = frame.f_code
+        if (code in callbacks or code.co_name in ("__del__", "unraisable_hook")
+                or code.co_filename in _WEAKREF_FILES):
+            return True
+        frame = frame.f_back
+    return False
+
+
+#: Weakref callbacks (WeakValueDictionary, WeakKeyDictionary, WeakSet,
+#: finalize) live in these files.
+_WEAKREF_FILES = frozenset(m.__file__ for m in (weakref, _weakrefset) if m.__file__)
+
+
 @contextmanager
 def _time_limit(seconds: float | None) -> Iterator[None]:
     if (seconds is None or not hasattr(signal, "setitimer")
@@ -157,13 +185,13 @@ def _time_limit(seconds: float | None) -> Iterator[None]:
     armed = [True]
 
     def on_alarm(signum: int, frame: FrameType | None) -> None:
-        if armed[0]:
+        if armed[0] and not _raise_would_be_lost(frame):
             raise _Timeout()
 
     old = signal.signal(signal.SIGALRM, on_alarm)
-    # The alarm repeats until disarmed: one raised where it is lost (user
-    # code's `except BaseException`, Hypothesis' gc callback, which only logs)
-    # must not let the input run unbounded.
+    # The alarm repeats until disarmed: one swallowed by user code's
+    # `except BaseException`, or skipped inside a gc callback or finaliser
+    # (see `_raise_would_be_lost`), must not let the input run unbounded.
     signal.setitimer(signal.ITIMER_REAL, seconds, min(seconds, 0.05))
     try:
         yield

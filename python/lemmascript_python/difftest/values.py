@@ -100,7 +100,8 @@ class Codec:
         if base is None:
             raise CodecError(f"no datatype {dafny_name!r} in the translated module {self.module.__name__}")
         prefix = base.__name__ + "_"
-        ctors = {sub.__name__[len(prefix):]: sub for sub in base.__subclasses__()
+        subclasses: list[type] = base.__subclasses__()
+        ctors = {sub.__name__[len(prefix):]: sub for sub in subclasses
                  if sub.__name__.startswith(prefix) and sub.__module__ == base.__module__}
         dt = _Datatype(base, ctors)
         self._types[dafny_name] = dt

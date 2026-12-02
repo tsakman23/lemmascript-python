@@ -9,6 +9,7 @@ from __future__ import annotations
 import dataclasses
 import enum
 import shutil
+import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -1621,3 +1622,33 @@ def test_m3_model_without_the_datatype_is_not_checked(tmp_path: Path, cache: Pat
     v = verdicts["swap"]
     assert v.status == "NOT CHECKED" and "no datatype 'Point'" in v.detail, v.describe()
     assert verdicts["plain"].status == "PASSED", verdicts["plain"].describe()
+
+
+def test_timeout_is_never_raised_inside_a_gc_callback() -> None:
+    """An alarm landing in a gc callback (Hypothesis registers one) must not
+    raise there: Python would report it as unraisable, which pytest fails the
+    test on. The repeating alarm raises later, back in the code under test."""
+    import gc
+
+    from lemmascript_python.difftest.runner import _time_limit, _Timeout
+
+    lost: list[object] = []
+
+    def slow_callback(phase: str, info: dict[str, int]) -> None:
+        if phase == "start":
+            time.sleep(0.01)
+
+    old_hook = sys.unraisablehook
+    sys.unraisablehook = lambda u: lost.append(u.exc_value)
+    gc.callbacks.append(slow_callback)
+    try:
+        with pytest.raises(_Timeout):
+            with _time_limit(0.05):
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:  # bounded, so a regression fails instead of hanging
+                    gc.collect()
+                    time.sleep(0.005)
+    finally:
+        gc.callbacks.remove(slow_callback)
+        sys.unraisablehook = old_hook
+    assert lost == []
